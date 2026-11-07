@@ -24,6 +24,11 @@ from .builder import resolve_python, run_process, _mask_path_arg
 CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 _VERSION_RE = re.compile(r"^\d+(\.\d+)+")
 
+# Nuitka 最低版本门槛: 低于此版本会出现已知的 onefile 启动崩溃
+# 4.3 → STATUS_ACCESS_VIOLATION(0xC0000005) 在 onefile bootstrap 内部,
+# 4.3.3 修复了该问题; 同时 4.x 起 --windows-console-mode 取代 --enable-console
+MIN_NUITKA_VERSION = (4, 3, 3)
+
 # MSVC 内部版本号 → 发布年份/名称
 # vswhere 的 catalog.productLineVersion 就是内部版本: 18 → 2026, 17 → 2022 等
 _MSVC_NAME_MAP = {
@@ -324,6 +329,90 @@ def check_nuitka():
         if ver:
             return True, ver
     return False, "未检测到"
+
+
+def install_nuitka(log_queue, stop_event, upgrade=False):
+    """安装或升级 Nuitka 到 resolve_python() 返回的解释器。
+
+    log_queue: queue.Queue, 接收 ("line", str) / ("ok", str) / ("error", str) / ("done", int) 四种事件。
+    stop_event: threading.Event, 外部置位则立即中止。
+    upgrade=True 时执行 pip install -U nuitka (升级)
+    upgrade=False 时执行 pip install nuitka (全新安装)
+    返回 0=成功, -1=失败, -2=取消
+    """
+    python = resolve_python() or sys.executable
+    cmd = [python, "-m", "pip", "install"]
+    if upgrade:
+        cmd.append("-U")
+    cmd.append("nuitka")
+
+    log_queue.put(("line",
+                   "[Nuitka %s] %s" %
+                   ("升级" if upgrade else "安装", " ".join(cmd))))
+    log_queue.put(("line",
+                   "[Nuitka %s] 目标解释器: %s" %
+                   ("升级" if upgrade else "安装", python)))
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            encoding="utf-8", errors="replace", bufsize=1,
+            creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        # 逐行读输出, 同时响应取消
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            if stop_event.is_set():
+                proc.kill()
+                proc.wait(timeout=5)
+                log_queue.put(("error", "[已取消] Nuitka %s 已中止" %
+                               ("升级" if upgrade else "安装")))
+                log_queue.put(("done", -2))
+                return -2
+            line = raw.rstrip()
+            if line:
+                log_queue.put(("line", line))
+        rc = proc.wait()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log_queue.put(("error", "[Nuitka %s] 启动 pip 失败: %s" %
+                       ("升级" if upgrade else "安装", e)))
+        log_queue.put(("done", -1))
+        return -1
+
+    if rc == 0:
+        ok, ver = check_nuitka()
+        if ok:
+            log_queue.put(("ok", "[Nuitka %s] 完成, 当前版本: %s" %
+                           ("升级" if upgrade else "安装", ver)))
+        else:
+            log_queue.put(("ok", "[Nuitka %s] pip 执行成功, 但再检测未发现 Nuitka "
+                           "(可能安装到了其他解释器)" %
+                           ("升级" if upgrade else "安装")))
+        log_queue.put(("done", 0))
+        return 0
+    else:
+        log_queue.put(("error", "[Nuitka %s] pip 退出码 %d, 请检查网络/权限后重试" %
+                       ("升级" if upgrade else "安装", rc)))
+        log_queue.put(("done", rc))
+        return rc
+
+
+def check_zstandard():
+    """检测 onefile 压缩依赖 zstandard, 返回 (是否可用, 版本/描述)。
+
+    Nuitka 的 onefile 模式用 zstandard 压缩载荷; 缺失时不会失败, 但会生成
+    未压缩产物(体积大、启动慢), 容易被误认为"打包成功却不可用"。
+    """
+    python = resolve_python() or sys.executable
+    proc = _probe([python, "-c",
+                   "import importlib.metadata as m;print(m.version('zstandard'))"],
+                  timeout=10)
+    if proc and proc.stdout:
+        ver = _parse_version(proc.stdout)
+        if ver:
+            return True, ver
+    return False, "未安装"
 
 
 # 合法 Nuitka 插件名: 小写字母/数字开头, 仅含小写字母、数字、连字符
@@ -744,7 +833,7 @@ def check_compiler(extra_dirs=None):
                     f"{g['path']}{ver_info}\n  来源: {g['source']}", ""))
                 ok = True
         else:
-            results.append(("MinGW64", "error", "未找到; 首次打包时 Nuitka 会自动下载",
+            results.append(("MinGW64", "warn", "未找到; 首次打包时 Nuitka 会自动下载",
                             "点击「下载 MinGW64」预下载, 或直接开始打包(已自动确认下载)"))
 
     return ok, results
@@ -763,17 +852,29 @@ def run_env_check(extra_dirs=None):
 
     ok_n, ver = check_nuitka()
     if ok_n:
-        hint = ""
+        status, detail, hint = "ok", ver, ""
         try:
-            nums = tuple(int(x) for x in ver.split(".")[:2])
-            if nums < (2, 0):
-                hint = "建议升级: pip install -U nuitka"
+            nums = tuple(int(x) for x in ver.split(".")[:len(MIN_NUITKA_VERSION)])
+            # 版本补零: 用户可能安装 "4.3" 而我们门槛是 (4,3,3), 先补成 (4,3,0) 再比
+            nums = nums + (0,) * (len(MIN_NUITKA_VERSION) - len(nums))
+            if nums < MIN_NUITKA_VERSION:
+                status = "warn"
+                detail = "%s (版本过旧, 建议 >= %s)" % (
+                    ver, ".".join(str(x) for x in MIN_NUITKA_VERSION))
+                hint = "升级 Nuitka: pip install -U nuitka"
         except ValueError:
             pass
-        items.append(("Nuitka", "ok", ver, hint))
+        items.append(("Nuitka", status, detail, hint))
     else:
         items.append(("Nuitka", "error", "未检测到",
                       "请安装: pip install nuitka (官方源: pip install nuitka)"))
+
+    ok_z, zver = check_zstandard()
+    if ok_z:
+        items.append(("onefile 压缩 (zstandard)", "ok", zver, ""))
+    else:
+        items.append(("onefile 压缩 (zstandard)", "warn", "未安装",
+                      "onefile 模式下打包时会自动安装: pip install zstandard"))
 
     ok_c, compiler_results = check_compiler(extra_dirs=extra_dirs)
     for name, status, detail, hint in compiler_results:
@@ -826,3 +927,221 @@ def run_mingw_download(log_queue, stop_event):
         log_queue.put(("mingw_done", code))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+# Python 顶级模块名 → Nuitka 插件名的映射。
+# 注意: 有些模块名和插件名不完全相同 (如 PySide6 模块 → pyside6 插件,
+# tkinter 模块 → tk-inter 插件)。一个模块名只映射一个插件 (一对一)。
+# 构建时只做"命中即勾选", 不影响用户已手动勾选/取消的其他插件。
+_MODULE_TO_PLUGIN = {
+    # GUI 框架 (最常见)
+    "pyside6": "pyside6",
+    "pyside2": "pyside2",
+    "pyqt6": "pyqt6",
+    "pyqt5": "pyqt5",
+    "tkinter": "tk-inter",
+    "turtle": "tk-inter",       # turtle 底层也是 tkinter
+    "kivy": "kivy",
+    "pywebview": "pywebview",
+    "gi": "gi",
+    # 数据科学
+    "numpy": "numpy",
+    "matplotlib": "matplotlib",
+    "scipy": "numpy",           # scipy 依赖 numpy, 间接需要
+    "tensorflow": "tensorflow",
+    "torch": "torch",
+    "transformers": "transformers",
+    "spacy": "spacy",
+    # 并发/网络
+    "trio": "trio",
+    "gevent": "gevent",
+    "eventlet": "eventlet",
+    "multiprocessing": "multiprocessing",
+    "playwright": "playwright",
+    # UPX 压缩不会自动勾选 (需要用户手动决定, 非依赖触发)
+}
+
+
+def analyze_script_imports(script_path, recursive=True):
+    """用 AST 静态分析主脚本及其项目内部依赖的 import 模块名。
+
+    递归策略 (仅 recursive=True 时):
+      - 只递归进入项目内部 .py 文件 (同项目目录下、相对导入或同根目录
+        的绝对导入), 不进入 site-packages 里的第三方包 (读不到源码也慢)
+      - 用 visited 集合防循环 (A→B→A 立即终止)
+      - 最大递归深度 10 + 最多扫描 50 个文件, 防巨型项目爆炸
+      - 每个文件只读 256KB, 与单文件模式同上限
+
+    绝不执行目标代码 — 即使脚本含恶意 import 或 side-effect 也不会触发。
+
+    返回: 去重后的顶级模块名小写集合 (set[str])。
+    文件不存在 / 语法错误 / 非 .py 时返回空集合。
+    """
+    if not script_path or not os.path.isfile(script_path):
+        return set()
+    if not script_path.lower().endswith(".py"):
+        return set()
+
+    script_path = os.path.abspath(script_path)
+    project_root = os.path.dirname(script_path)
+
+    # DFS 递归扫描
+    MAX_DEPTH = 10
+    MAX_FILES = 50
+    visited = set()           # 已访问文件绝对路径 (防循环)
+    modules = set()
+    file_count = [0]           # 可变计数器 (防超上限)
+
+    def _parse_file(path):
+        """返回该文件扫描到的顶级 import 集合 (失败返回空)。"""
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                source = f.read(256 * 1024)
+        except OSError:
+            return None
+        try:
+            tree = ast.parse(source, filename=path)
+        except (SyntaxError, ValueError):
+            return None
+        return tree
+
+    def _extract_imports(tree, current_file):
+        """从 AST 提取 (顶级模块名集合, 候选相对导入目标)。
+
+        返回 (top_level_mods, relative_import_targets):
+          - top_level_mods: import foo / from foo import bar 里的顶级包名
+          - relative_import_targets: from . import x / from ..foo import bar 里的
+            相对导入目标模块路径 (仅项目内部, 用于继续递归)
+          - absolute_internal: from project_pkg.xxx import y 这种、顶级包名
+            与项目根目录包名匹配的, 视为内部依赖, 继续递归
+        """
+        top_level = set()
+        rel_targets = set()
+        abs_internal = set()
+
+        current_dir = os.path.dirname(current_file)
+
+        for node in ast.iter_child_nodes(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0].lower()
+                    if top:
+                        top_level.add(top)
+                        # import b / import pkg.utils → 检查顶级包名是否在项目根目录, 是则递归
+                        candidate_py = os.path.join(project_root, top + ".py")
+                        candidate_pkg = os.path.join(project_root, top)
+                        if os.path.isfile(candidate_py) or os.path.isdir(candidate_pkg):
+                            abs_internal.add(alias.name)
+
+            elif isinstance(node, ast.ImportFrom):
+                if node.level and node.level > 0:
+                    # 相对导入: from . import x → 当前包 __init__.py 或同目录 x.py
+                    # from ..foo import bar → 上一级 foo/__init__.py
+                    if node.module:
+                        rel_targets.add((node.level, node.module))
+                    else:
+                        # from . import x, y — 每个 name 都是同目录下的 .py
+                        for alias in node.names:
+                            rel_targets.add((node.level, alias.name))
+                elif node.module:
+                    # 绝对导入 from foo.bar import baz
+                    top = node.module.split(".")[0].lower()
+                    if top:
+                        top_level.add(top)
+                        # 检查顶级包名是否在项目根目录 → 整个 from 路径视为内部
+                        candidate_py = os.path.join(project_root, top + ".py")
+                        candidate_pkg = os.path.join(project_root, top)
+                        if os.path.isfile(candidate_py) or os.path.isdir(candidate_pkg):
+                            abs_internal.add(node.module)
+                            # from pkg import utils → 除了 pkg/__init__.py, 还要进 pkg/utils.py
+                            for alias in node.names:
+                                abs_internal.add(node.module + "." + alias.name)
+
+        return top_level, rel_targets, abs_internal
+
+    def _resolve_relative(current_file, level, module_name):
+        """把相对导入 (from .foo import bar, level=1) 解析为绝对文件路径。
+
+        level=1 → 当前包目录; level=2 → 上一级 ...
+        成功返回绝对路径; 失败 (超出文件系统顶层 / 不是 .py) 返回 None。
+        """
+        current_dir = os.path.dirname(current_file)
+        # 向上 level-1 级 (from . 是 level=1, 不向上; from .. 是 level=2, 上一级)
+        base_dir = current_dir
+        for _ in range(max(0, level - 1)):
+            parent = os.path.dirname(base_dir)
+            if parent == base_dir:   # 到文件系统根了
+                return None
+            base_dir = parent
+        # 解析模块路径: foo.bar → base_dir/foo/bar.py 或 base_dir/foo/bar/__init__.py
+        parts = module_name.split(".")
+        cand_dir = base_dir
+        for part in parts[:-1]:
+            cand_dir = os.path.join(cand_dir, part)
+            if not os.path.isdir(cand_dir):
+                return None
+        last = parts[-1]
+        py = os.path.join(cand_dir, last + ".py")
+        init_py = os.path.join(cand_dir, last, "__init__.py")
+        if os.path.isfile(py):
+            return os.path.abspath(py)
+        if os.path.isfile(init_py):
+            return os.path.abspath(init_py)
+        return None
+
+    def _walk(file_path, depth):
+        if depth > MAX_DEPTH:
+            return
+        abs_path = os.path.abspath(file_path)
+        if abs_path in visited:
+            return           # 循环包含: A→B→C→A, visited 已标记 A, 立即终止
+        if file_count[0] >= MAX_FILES:
+            return           # 防御性上限
+        visited.add(abs_path)
+        file_count[0] += 1
+
+        tree = _parse_file(abs_path)
+        if tree is None:
+            return
+
+        top_level, rel_targets, abs_internal = _extract_imports(tree, abs_path)
+
+        # 收集所有顶级模块名
+        modules.update(top_level)
+
+        if not recursive:
+            return
+
+        # 递归相对导入目标
+        for level, mod in rel_targets:
+            target = _resolve_relative(abs_path, level, mod)
+            if target and os.path.isfile(target):
+                _walk(target, depth + 1)
+
+        # 递归绝对导入但属于项目内部的目标
+        for mod in abs_internal:
+            # mod = "mypkg.utils.helpers", 尝试 project_root/mypkg/utils/helpers.py
+            cand = os.path.join(project_root, *mod.split("."))
+            if os.path.isfile(cand + ".py"):
+                _walk(os.path.abspath(cand + ".py"), depth + 1)
+            elif os.path.isfile(os.path.join(cand, "__init__.py")):
+                _walk(os.path.abspath(os.path.join(cand, "__init__.py")), depth + 1)
+
+    _walk(script_path, 0)
+    return modules
+
+
+def suggest_plugins_from_imports(script_path):
+    """分析脚本 import (含项目内部依赖递归), 返回建议勾选的 Nuitka 插件名集合。
+
+    递归分析项目内部 .py 文件, 自动处理 A→B→A 循环 (visited 集合),
+    最大深度 10 / 最多 50 文件上限防爆炸。用户手动勾选的插件不受影响。
+    返回 set[str], 空集合表示无匹配或分析失败。
+    """
+    mods = analyze_script_imports(script_path, recursive=True)
+    suggested = set()
+    for mod in mods:
+        plugin = _MODULE_TO_PLUGIN.get(mod)
+        if plugin:
+            suggested.add(plugin)
+    return suggested

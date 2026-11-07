@@ -228,13 +228,13 @@ def build_command(cfg):
     if cfg.get("output_filename"):
         cmd.append("--output-filename=%s" % cfg["output_filename"])
 
-    # 控制台模式: --windows-console-mode / --enable-console 仅 Windows 有效
+    # 控制台模式: 仅 Windows 有效
+    # Nuitka 2.0+ 统一使用 --windows-console-mode; 旧参数 --enable-console 在 4.x
+    # 已废弃(只触发 WARNING, 后续版本会移除), 不再生成
     if os.name == "nt":
-        if cfg.get("console"):
-            cmd.append("--enable-console")
-        else:
-            cmd.append("--windows-console-mode=disable")
-    # Linux / macOS 上 --enable-console 无意义, Nuitka 默认带控制台
+        cmd.append("--windows-console-mode=%s"
+                   % ("force" if cfg.get("console") else "disable"))
+    # Linux / macOS 默认带控制台, 无需该参数
 
     # 图标: --windows-icon-from-ico 仅 Windows 有效; 跨平台用 --include-data-files 打进去
     if cfg.get("icon"):
@@ -374,7 +374,8 @@ def _build_env(cfg, log_queue):
             log_queue.put(("line", "[环境] Nuitka 缓存目录: %s" % cache_dir))
 
     # Qt 插件目录自动探测 (修复 PyQt5/PySide 在 Python 3.13+ 上的布局问题)
-    python_exe = resolve_python()
+    # 仅真实构建(cfg 非空)需要; pip 安装等辅助进程跳过, 省去无谓的探测开销
+    python_exe = resolve_python() if cfg is not None else None
     if python_exe:
         qt_dirs = _detect_qt_plugin_dirs(python_exe)
         if qt_dirs:
@@ -406,6 +407,43 @@ def _mask_path_arg(arg):
     if os.sep in arg or "/" in arg:
         return os.path.basename(arg)
     return arg
+
+
+def _has_zstandard(python):
+    """探测指定解释器是否安装了 onefile 压缩依赖 zstandard"""
+    try:
+        proc = subprocess.run(
+            [python, "-c",
+             "import importlib.metadata as m;print(m.version('zstandard'))"],
+            capture_output=True, text=True, timeout=15,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        return proc.returncode == 0 and bool(proc.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def ensure_onefile_compression(python, log_queue, stop_event):
+    """确保 onefile 载荷压缩依赖 zstandard 可用, 返回是否继续构建。
+
+    Nuitka 的 onefile 模式用 zstandard 压缩载荷。缺失时 Nuitka 不会失败,
+    只会退化为未压缩产物(体积大、启动更慢), 容易被误认为"打包异常"。
+    这里在构建前主动检测并自动安装; 安装失败仅警告并继续。
+    """
+    if _has_zstandard(python):
+        return True
+    log_queue.put(("warn", "[环境] 缺少 onefile 压缩依赖 zstandard, 正在自动安装..."))
+    code = run_process([python, "-m", "pip", "install", "zstandard"],
+                       cwd=None, log_queue=log_queue, stop_event=stop_event)
+    if code == -2:
+        log_queue.put(("error", "[已取消] 停止安装 zstandard, 打包中止。"))
+        return False
+    if code == 0 and _has_zstandard(python):
+        log_queue.put(("ok", "[环境] zstandard 安装完成, onefile 将启用压缩。"))
+    else:
+        log_queue.put(("warn", "[环境] zstandard 安装失败(可能无网络), "
+                               "本次将生成未压缩的 onefile 产物。"
+                               "可稍后手动执行: pip install zstandard"))
+    return True
 
 
 def run_build(log_queue, stop_event, cfg):
@@ -440,6 +478,11 @@ def run_build(log_queue, stop_event, cfg):
         log_queue.put(("warn",
                        "已忽略 UI 已管控的高级参数: %s (请使用表单对应字段)"
                        % ", ".join(blocked_flags)))
+    # onefile 压缩依赖: zstandard 缺失会导致产物不压缩(体积大且启动慢)
+    if (cfg.get("mode") or "onefile") == "onefile":
+        if not ensure_onefile_compression(cmd[0], log_queue, stop_event):
+            log_queue.put(("done", -2))
+            return
     # 回显脱敏: 去掉 PowerShell 前缀, 路径只显示 basename, 防止日志泄露项目位置
     masked_cmd = " ".join(_mask_path_arg(a) for a in cmd)
     log_queue.put(("cmd", masked_cmd))

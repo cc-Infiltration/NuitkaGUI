@@ -133,12 +133,12 @@ LTO_FROM_LABEL = {label: value for value, label in LTO_OPTIONS}
 # C 编译阶段由 Scons 接管, 子进程模式下无模块级进度, 仅能识别"开始/链接"两端点。
 PROGRESS_STEPS = (
     ("starting python compilation", "启动 Nuitka", 2),
-    ("downloading", "下载编译器/依赖", 5),
+    ("downloading", "下载资源", 5),
     ("completed python level compilation", "Python 编译完成", 35),
-    ("generating source code", "生成 C 源码", 50),
+    ("generating source code", "生成 C 代码", 50),
     ("running data composer", "生成数据", 60),
     ("running c compilation", "C 编译开始", 72),
-    ("c linking", "C 编译完成/链接", 90),
+    ("c linking", "链接obj", 90),
     ("successfully created", "完成", 100),
 )
 
@@ -252,6 +252,71 @@ def analyze_failure(log_text):
             uniq.append((title, fix))
     return uniq
 
+
+# 从日志中提取 File 相关错误行的正则 (Python traceback / MSVC C 错误 / Nuitka FATAL)
+_FILE_LINE_PATTERNS = [
+    # Python traceback: File "xxx.py", line 42
+    re.compile(r'^\s*File\s+["\']([^"\']+)["\'].*$', re.MULTILINE),
+    # MSVC C 错误: xxx.c(123) : error Cxxxx
+    re.compile(r'^(.+\.[A-Za-z0-9]+)\((\d+)\)\s*:\s*error.*$', re.MULTILINE),
+    # Nuitka FATAL 含文件路径: FATAL: Cannot open 'xxx.py'
+    re.compile(r'(fatal|error)[^\n]*[\'"]?([A-Za-z]:[\\/][^\'"\n]+|[/][^\'"\n]+)[\'"]?',
+               re.IGNORECASE),
+]
+
+# 单行长度上限, 超过截断 (防日志注入/爆屏)
+_MAX_SNIPPET_LEN = 300
+# 最多展示的错误片段数
+_MAX_SNIPPETS = 8
+
+
+def _sanitize_snippet(text):
+    """对从日志中提取的错误片段做安全消毒。
+
+    - 移除 NULL 和其他控制字符 (保留 \t \n \r)
+    - 单行超长截断
+    - 防止 QSS/HTML 注入: strip 后去掉首尾空白
+    """
+    text = (text or "").strip()
+    # 移除除 \t \n \r 外的控制字符
+    text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', text)
+    if len(text) > _MAX_SNIPPET_LEN:
+        text = text[:_MAX_SNIPPET_LEN] + "..."
+    return text
+
+
+def extract_error_snippets(log_text):
+    """从 Nuitka 构建日志中提取与文件路径相关的实际错误行。
+
+    典型匹配:
+      - Python traceback 中的 File "xxx.py", line N
+      - MSVC C 编译器错误 xxx.c(123) : error Cxxxx
+      - Nuitka FATAL 中提到的具体文件路径
+
+    返回去重保序的字符串列表, 已做长度截断和控制字符清理。
+    无命中时返回空列表。
+    """
+    if not log_text:
+        return []
+    snippets = []
+    seen = set()
+    for pat in _FILE_LINE_PATTERNS:
+        try:
+            for m in pat.finditer(log_text):
+                line = m.group(0)
+                clean = _sanitize_snippet(line)
+                if not clean:
+                    continue
+                if clean in seen:
+                    continue
+                seen.add(clean)
+                snippets.append(clean)
+                if len(snippets) >= _MAX_SNIPPETS:
+                    return snippets
+        except re.error:
+            continue
+    return snippets
+
 # 日志区样式与文字颜色(按主题)
 LOG_STYLES = {
     "light": ("QPlainTextEdit{background:#f7f9fc;color:#1f2328;"
@@ -307,7 +372,7 @@ def _classify_line_level(line):
 
 
 class WorkerQueue:
-    """把 builder/deps 的 log_queue.put(item) 转发为 Qt 信号(跨线程安全)。"""
+    """把 builder/deps 的 log_queue.put(item) 转发为 Qt 信号(跨线程安全)"""
 
     def __init__(self, worker):
         self._worker = worker
@@ -920,15 +985,24 @@ class NuitkaGUI(QMainWindow):
         log_btns = QHBoxLayout()
         log_btns.setSpacing(8)
         self.btn_env = QPushButton("环境检查")
+        self.btn_nuitka_fix = QPushButton("")
+        self.btn_nuitka_fix.setObjectName("nuitkaFixBtn")
+        self.btn_nuitka_fix.setStyleSheet(
+            "QPushButton{background:#d63031;color:#fff;border:none;"
+            "padding:6px 14px;border-radius:6px;font-weight:600;}"
+            "QPushButton:hover{background:#e74c3c;}"
+            "QPushButton:disabled{background:#7f8c8d;color:#ecf0f1;}")
+        self.btn_nuitka_fix.setVisible(False)
         self.btn_mingw = QPushButton("下载 MinGW64")
         btn_preview = QPushButton("预览命令")
         btn_clear = QPushButton("清空日志")
         self.btn_env.clicked.connect(self._start_env_check)
+        self.btn_nuitka_fix.clicked.connect(self._fix_nuitka)
         self.btn_mingw.clicked.connect(self._download_mingw)
-        self.btn_mingw.setEnabled(False)
         btn_preview.clicked.connect(self._preview_command)
         btn_clear.clicked.connect(self._clear_log)
-        for b in (self.btn_env, self.btn_mingw, btn_preview, btn_clear):
+        for b in (self.btn_env, self.btn_nuitka_fix, self.btn_mingw,
+                  btn_preview, btn_clear):
             log_btns.addWidget(b)
         log_btns.addStretch()
         log_layout.addLayout(log_btns)
@@ -966,23 +1040,30 @@ class NuitkaGUI(QMainWindow):
         return scroll, content
 
     # ---------- 选项卡懒加载 ----------
-    def _ensure_tab(self, idx):
-        """首次切换到某页签时才构建其内容, 降低启动开销。"""
+    def _ensure_tab(self, idx, select=True):
+        """首次切换到某页签时才构建其内容, 降低启动开销。
+
+        select=False 时仅构建不选中当前页签, 供 _ensure_all_tabs 批量预构建用,
+        避免循环末尾把当前页签"刷"到最后一个 (打包流程中常见)。
+        """
         if idx in self._built_tabs:
+            if select:
+                self.tabs.setCurrentIndex(idx)
             return
         self._built_tabs.add(idx)
         label, fn_name = TAB_SPECS[idx]
         widget = getattr(self, fn_name)()
         self.tabs.removeTab(idx)
         self.tabs.insertTab(idx, widget, label)
-        self.tabs.setCurrentIndex(idx)
+        if select:
+            self.tabs.setCurrentIndex(idx)
         if self._pending_cfg is not None:
             self._apply_tab_cfg(idx, self._pending_cfg)
 
     def _ensure_all_tabs(self):
-        """确保全部页签已构建(读取/保存完整配置前调用)。"""
+        """确保全部页签已构建(读取/保存完整配置前调用), 不改变当前页签。"""
         for i in range(len(TAB_SPECS)):
-            self._ensure_tab(i)
+            self._ensure_tab(i, select=False)
 
     def _apply_tab_cfg(self, idx, cfg):
         """把配置恢复到指定页签的控件(懒加载页签首次构建后调用)。"""
@@ -1034,6 +1115,19 @@ class NuitkaGUI(QMainWindow):
                          " 安装 Nuitka 后重启本工具即切换为自动发现。")
         layout.addWidget(info)
 
+        # 智能勾选: 分析主脚本 AST import, 自动勾选匹配的 Nuitka 插件
+        smart_row = QHBoxLayout()
+        smart_row.setSpacing(8)
+        self.btn_smart_plugins = QPushButton("🔍 智能勾选 (分析主脚本 import)")
+        self.btn_smart_plugins.setToolTip(
+            "对主脚本做 AST 静态分析 (不执行代码), "
+            "识别 tkinter/PySide6/numpy 等依赖, 自动勾选对应插件。\n"
+            "不影响您已手动勾选/取消的其他插件。")
+        self.btn_smart_plugins.clicked.connect(self._smart_toggle_plugins)
+        smart_row.addWidget(self.btn_smart_plugins)
+        smart_row.addStretch()
+        layout.addLayout(smart_row)
+
         # 分组视图: 已知插件沿用内置分组与说明, 仅保留实际安装存在的;
         # 内置列表之外的新发现插件归入「其他」; 发现失败则回退内置全量
         known = {name for _, plugins in PLUGIN_GROUPS for name, _ in plugins}
@@ -1081,6 +1175,80 @@ class NuitkaGUI(QMainWindow):
             cb.setStyleSheet("QCheckBox{color:#d98a8a;}")
         else:
             cb.setStyleSheet("")
+
+    def _smart_toggle_plugins(self):
+        """分析主脚本 AST import, 自动勾选匹配的 Nuitka 插件。
+
+        设计:
+        - 只勾选命中的插件, 不取消用户已手动勾选/取消的其他插件
+        - 主脚本为空或不存在时给出提示, 不报错
+        - 分析结果写日志, 用户可直接看到被勾选了哪些
+        """
+        script = self.ed_script.text().strip()
+        if not script:
+            QMessageBox.information(
+                self, "智能勾选",
+                "请先在顶部选择主脚本 (.py 文件), 再点智能勾选。")
+            return
+        if not os.path.isfile(script):
+            QMessageBox.warning(
+                self, "智能勾选",
+                "主脚本文件不存在:\n%s\n\n请重新选择后重试。" % script)
+            return
+
+        self.btn_smart_plugins.setEnabled(False)
+        self.btn_smart_plugins.setText("分析中...")
+        QApplication.processEvents()  # 刷新按钮状态 (AST 分析极快, 无需后台线程)
+
+        try:
+            suggested = deps.suggest_plugins_from_imports(script)
+        except Exception as exc:
+            suggested = set()
+            self._log("智能勾选分析异常: %s" % exc, "warn")
+
+        # 过滤: 只勾选插件页签里实际存在的 checkbox (某些自动发现的插件
+        # 可能不在 plugin_checks 里, 但 suggest 返回的也是已知映射, 应该全命中)
+        newly_checked = []
+        already_checked = []
+        for plugin in sorted(suggested):
+            cb = self.plugin_checks.get(plugin)
+            if cb is None:
+                continue
+            if cb.isChecked():
+                already_checked.append(plugin)
+            else:
+                cb.setChecked(True)
+                newly_checked.append(plugin)
+
+        # 恢复按钮状态
+        self.btn_smart_plugins.setEnabled(True)
+        self.btn_smart_plugins.setText("🔍 智能勾选 (分析主脚本 import)")
+
+        # 写日志 + 弹窗反馈
+        mods = deps.analyze_script_imports(script)
+        self._log("========== 智能勾选 ==========", "cmd")
+        self._log("主脚本: %s" % os.path.basename(script), "normal")
+        self._log("检测到顶级 import (%d 个): %s"
+                  % (len(mods), ", ".join(sorted(mods)) or "(无)"), "normal")
+        if newly_checked:
+            self._log("新增勾选 %d 个插件: %s"
+                      % (len(newly_checked), ", ".join(newly_checked)), "ok")
+        if already_checked:
+            self._log("已勾选 %d 个插件 (保持不变): %s"
+                      % (len(already_checked), ", ".join(already_checked)), "normal")
+        if not suggested:
+            self._log("未匹配到任何 Nuitka 插件 (import 中无 GUI/数据科学/网络依赖)", "warn")
+
+        # 简短弹窗结果
+        lines = ["智能勾选完成。"]
+        lines.append("")
+        if newly_checked:
+            lines.append("本次新增勾选: %s" % ", ".join(newly_checked))
+        if already_checked:
+            lines.append("已勾选 (保持): %s" % ", ".join(already_checked))
+        if not suggested:
+            lines.append("未匹配到可自动勾选的插件。")
+        QMessageBox.information(self, "智能勾选", "\n".join(lines))
 
     def _build_basic_tab(self):
         scroll, content = self._scrollable()
@@ -1426,6 +1594,34 @@ class NuitkaGUI(QMainWindow):
             return "warn"
 
         self.env_nuitka_ok = status_of("Nuitka") != "error"
+        # 取出 Nuitka 完整信息, 用于决定修复按钮显示
+        nuitka_info = next((it for it in items if it[0] == "Nuitka"), None)
+        if nuitka_info:
+            n_status = nuitka_info[1]
+            n_detail = nuitka_info[2]
+            if n_status == "error":
+                # 未安装
+                self.btn_nuitka_fix.setText("安装 Nuitka")
+                self.btn_nuitka_fix.setToolTip(
+                    "当前 Python 环境未检测到 Nuitka, 点击一键安装最新版")
+                self.btn_nuitka_fix.setProperty("mode", "install")
+                self.btn_nuitka_fix.setVisible(True)
+                self.btn_nuitka_fix.setEnabled(True)
+            elif n_status == "warn":
+                # 版本过旧
+                self.btn_nuitka_fix.setText("升级 Nuitka (%s)" % n_detail.split()[0])
+                self.btn_nuitka_fix.setToolTip(
+                    "%s, 可能导致 onefile 崩溃等问题; 点击一键升级到最新版" % n_detail)
+                self.btn_nuitka_fix.setProperty("mode", "upgrade")
+                self.btn_nuitka_fix.setVisible(True)
+                self.btn_nuitka_fix.setEnabled(True)
+            else:
+                # ok: 隐藏按钮
+                self.btn_nuitka_fix.setVisible(False)
+                self.btn_nuitka_fix.setEnabled(False)
+        else:
+            self.btn_nuitka_fix.setVisible(False)
+            self.btn_nuitka_fix.setEnabled(False)
         if os.name == "nt":
             self.env_compiler_ok = any(
                 status_of(name) == "ok"
@@ -1454,6 +1650,48 @@ class NuitkaGUI(QMainWindow):
         else:
             self.lbl_status.setText("环境检查: 通过 (警告 %d 个)" % warns)
             self._log("环境检查: 通过 ✔ (%d 个警告)" % warns, "ok")
+
+    # ---------- Nuitka 一键安装/升级 ----------
+    def _fix_nuitka(self):
+        """一键安装或升级 Nuitka, 完成后自动重新做环境检查。"""
+        mode = self.btn_nuitka_fix.property("mode") or "install"
+        upgrade = (mode == "upgrade")
+        label = "升级 Nuitka" if upgrade else "安装 Nuitka"
+
+        if self.building:
+            QMessageBox.warning(self, "提示", "正在打包中, 请稍后再试。")
+            return
+
+        self._log("========== %s ==========" % label, "cmd")
+        self.btn_nuitka_fix.setEnabled(False)
+        self.btn_env.setEnabled(False)
+        self.lbl_status.setText("%s中..." % label)
+
+        self._nuitka_fix_worker = BuildWorker()
+        queue = WorkerQueue(self._nuitka_fix_worker)
+        self._nuitka_fix_worker.output.connect(self._on_output)
+        self._nuitka_fix_worker.error.connect(lambda t: self._log(t, "error"))
+        self._nuitka_fix_worker.ok.connect(lambda t: self._log(t, "ok"))
+        self._nuitka_fix_worker.done.connect(
+            lambda rc: self._on_nuitka_fix_done(rc, upgrade))
+        self._nuitka_fix_worker.start(
+            deps.install_nuitka, queue, self.stop_event, upgrade)
+
+    def _on_nuitka_fix_done(self, rc, upgrade):
+        """Nuitka 安装/升级完成回调。"""
+        label = "升级" if upgrade else "安装"
+        self.btn_env.setEnabled(True)
+        if rc == 0:
+            self._log("[Nuitka %s] 成功 ✔ 自动重新做环境检查..." % label, "ok")
+            QTimer.singleShot(400, self._start_env_check)
+        elif rc == -2:
+            self._log("[Nuitka %s] 已取消" % label, "warn")
+            self.btn_nuitka_fix.setEnabled(True)
+        else:
+            self._log("[Nuitka %s] 失败 (退出码 %d), 请检查网络/权限后重试"
+                      % (label, rc), "error")
+            self.btn_nuitka_fix.setEnabled(True)
+            self.btn_nuitka_fix.setText("重试 %s Nuitka" % label)
 
     # ---------- 任务执行(后台线程) ----------
     def _start_worker(self, target, *args):
@@ -1557,8 +1795,9 @@ class NuitkaGUI(QMainWindow):
             self._log("========== 打包失败 (退出码 %s) ==========" % code, "error")
             # 自动跳转到日志第一条 FATAL/ERROR 行, 帮助快速定位
             self._jump_to_first_error()
+            log_plain = self.log_text.toPlainText()
             # 从日志中自动诊断失败原因, 给出针对性提示
-            findings = analyze_failure(self.log_text.toPlainText())
+            findings = analyze_failure(log_plain)
             if (deps.python_requires_msvc() and not deps.find_msvc()
                     and not any("MSVC" in title for title, _ in findings)):
                 findings.append(
@@ -1570,13 +1809,25 @@ class NuitkaGUI(QMainWindow):
                 self._log("建议: %s" % fix, "warn")
             if not findings:
                 self._log("未能识别具体原因, 请查看上方日志中的 FATAL/ERROR 行。", "warn")
+            # 从日志中提取实际 File 相关错误片段 (Python traceback / C 编译错误)
+            snippets = extract_error_snippets(log_plain)
+            for snip in snippets:
+                self._log("文件错误: %s" % snip, "error")
+
             lines = ["打包失败 (退出码 %s)。" % code, ""]
+            # 诊断建议
             if findings:
                 for title, fix in findings[:2]:
                     lines.append("• %s" % title)
                     lines.append("  建议: %s" % fix)
             else:
                 lines.append("未识别到具体原因, 请查看日志中的错误信息。")
+            # 实际错误片段 (直接指向 File/行号)
+            if snippets:
+                lines.append("")
+                lines.append("— 日志中提取的错误片段 —")
+                for snip in snippets:
+                    lines.append("  %s" % snip.strip())
             QMessageBox.critical(self, "打包失败", "\n".join(lines))
 
     def _on_mingw_done(self, code):
