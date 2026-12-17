@@ -3,8 +3,8 @@
 QMainWindow { background: #f4f6f9; }
 QWidget { font-family: "Microsoft YaHei UI","Segoe UI",sans-serif; font-size: 9.5pt; color: #1f2328; }
 QGroupBox {
-    background: #ffffff;
-    border: 1px solid #e3e8ef;
+    background: #faf7f7ff;
+    border: 1px solid #e1e6edff;
     border-radius: 8px;
     margin-top: 14px;
     padding: 10px 6px 6px 6px;
