@@ -30,9 +30,13 @@
 **环境要求**：Python 3.10+、Nuitka `>=4.2.1,<4.3.0`、PySide6 `>=6.7.0`；Python 3.13+ 需 MSVC（`winget install Microsoft.VisualStudio.2022.BuildTools`），3.12 及以下首次打包自动下载 MinGW64。
 
 ```bash
+python -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python main.py
 ```
+
+> Ubuntu 23.04+ / Debian 12+ 的系统 Python 受 PEP 668 保护，禁止 pip 直接安装，请使用上面的虚拟环境（本工具的「一键安装 Nuitka」同样需要选到虚拟环境里的 python）。
 
 ## 使用流程
 

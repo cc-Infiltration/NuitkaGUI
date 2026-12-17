@@ -518,6 +518,7 @@ def install_nuitka(log_queue, stop_event, upgrade=False):
                    "[Nuitka %s] 目标解释器: %s" %
                    ("升级" if upgrade else "安装", python)))
 
+    managed_env = False
     try:
         proc = subprocess.Popen(
             cmd,
@@ -537,6 +538,9 @@ def install_nuitka(log_queue, stop_event, upgrade=False):
                 return -2
             line = raw.rstrip()
             if line:
+                # 记下 PEP 668 拒装, 结束后给出可执行的修复建议
+                if "externally-managed-environment" in line.lower():
+                    managed_env = True
                 log_queue.put(("line", line))
         rc = proc.wait()
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -559,6 +563,14 @@ def install_nuitka(log_queue, stop_event, upgrade=False):
     else:
         log_queue.put(("error", "[Nuitka %s] pip 退出码 %d, 请检查网络/权限后重试" %
                        ("升级" if upgrade else "安装", rc)))
+        if managed_env:
+            log_queue.put(("error",
+                           "[Nuitka %s] 系统 Python 受 PEP 668 保护, 禁止 pip 直装。"
+                           "建议改用虚拟环境: python3 -m venv .venv && "
+                           ".venv/bin/pip install nuitka, 然后在「解释器」页选中 "
+                           ".venv/bin/python; 或手动执行 "
+                           "python3 -m pip install --break-system-packages nuitka"
+                           % ("升级" if upgrade else "安装")))
         log_queue.put(("done", rc))
         return rc
 
@@ -1044,8 +1056,13 @@ def run_env_check(extra_dirs=None):
             pass
         items.append(("Nuitka", status, detail, hint))
     else:
-        items.append(("Nuitka", "error", "未检测到",
-                      "请安装: pip install nuitka (官方源: pip install nuitka)"))
+        hint = "请安装: pip install nuitka (官方源: pip install nuitka)"
+        if os.name != "nt":
+            # Ubuntu 23.04+ / Debian 12+ 的系统 Python 受 PEP 668 保护, pip 直装会被拒绝
+            hint = ("系统 Python 禁止 pip 直装 (PEP 668): 先执行 "
+                    "python3 -m venv .venv && .venv/bin/pip install nuitka, "
+                    "再到「解释器」页选中 .venv/bin/python")
+        items.append(("Nuitka", "error", "未检测到", hint))
 
     ok_z, zver = check_zstandard()
     if ok_z:
