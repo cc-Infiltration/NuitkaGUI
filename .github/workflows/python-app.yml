@@ -1,5 +1,7 @@
-# CI: Windows/Linux 双端测试
-name: CI / Build (Nuitka)
+# CI: 程序功能测试 (Windows / Linux)
+# 测试目标是本工具自身功能 (命令构造/配置读写/解释器发现/插件解析/GUI),
+# 不再把 Nuitka 打包成功与否当作测试内容; 打包验证改为手动触发。
+name: CI / Tests
 
 on:
   push:
@@ -12,26 +14,73 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  test:
+    name: 功能测试 / ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: Windows+GCC
+          - name: Windows 3.12
+            os: windows-latest
+            python-version: '3.12'
+          - name: Windows 3.13
+            os: windows-latest
+            python-version: '3.13'
+          - name: Ubuntu 3.12
+            os: ubuntu-24.04
+            python-version: '3.12'
+          - name: Ubuntu 3.13
+            os: ubuntu-24.04
+            python-version: '3.13'
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      # 无头运行 Qt (GUI 功能测试)
+      QT_QPA_PLATFORM: offscreen
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      # PySide6 无头运行所需系统库
+      - name: Linux 运行库
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt flake8
+
+      - name: 静态检查 (语法错误 / 未定义名)
+        run: flake8 --select=E9,F63,F7,F82 --max-line-length=100 main.py modules tests
+
+      - name: 功能测试
+        run: python -m unittest discover -s tests -v
+
+  package:
+    name: 打包验证 / ${{ matrix.name }}
+    # 仅手动触发: 验证 Nuitka 打包产物能否生成并启动, 不作为提交门槛
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
             os: windows-latest
             python-version: '3.12'
             nuitka-compiler-flag: '--mingw64'
-            needs-vcvars: false
-          - name: Windows+VC
-            os: windows-latest
-            python-version: '3.13'
-            nuitka-compiler-flag: ''
-            needs-vcvars: true
-          - name: Ubuntu+gcc
+          - name: Ubuntu
             os: ubuntu-24.04
             python-version: '3.13'
             nuitka-compiler-flag: ''
-            needs-vcvars: false
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -44,16 +93,14 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
-      # Linux: gcc + zlib1g-dev
       - name: apt deps
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -y
           sudo apt-get install -y build-essential zlib1g-dev
 
-      # Windows 3.12: winget 装 MSYS2 MinGW64, 加 PATH
       - name: 安装 MinGW64
-        if: runner.os == 'Windows' && matrix.python-version == '3.12'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           winget install -e --id MSYS2.MSYS2 --accept-package-agreements --accept-source-agreements
@@ -65,55 +112,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: flake8
-        run: |
-          pip install flake8
-          flake8 --max-line-length=100 --extend-ignore=E501,W503,E265,E303,E305,E127,E741 . || true
-
-      - name: 程序冒烟测试
-        run: |
-          python -c "
-          import py_compile, glob, sys
-          for f in glob.glob('modules/*.py') + ['main.py']:
-              py_compile.compile(f, doraise=True)
-          sys.path.insert(0, '.')
-          from modules import config, deps, builder
-          print('OK')
-          "
-
-      # Windows+VC
-      - name: MSVC nuitka构建
-        if: runner.os == 'Windows' && matrix.needs-vcvars
-        shell: pwsh
-        run: |
-          # 注入 MSVC 环境
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $installPath = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $installPath) { throw "MSVC not found" }
-          Write-Host "VS: $installPath"
-          $vsdev = Join-Path $installPath "Common7\Tools\VsDevCmd.bat"
-          $tmp = [System.IO.Path]::GetTempFileName()
-          cmd /c "`"$vsdev`" -arch=x64 -host_arch=x64 && set > `"$tmp`""
-          Get-Content $tmp | ForEach-Object {
-            if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($matches[1])" -Value $matches[2] }
-          }
-          Remove-Item $tmp -Force
-          cl
-
-          # 构建 — 普通数组 + splat (@), 空值已经在矩阵里不存在
-          $flags = @(
-            '--standalone', '--onefile', '--enable-plugin=pyside6',
-            '--assume-yes-for-downloads', '--jobs=4',
-            '--windows-console-mode=disable', '--windows-icon-from-ico=a.ico',
-            '--include-data-files=a.ico=a.ico',
-            '--output-filename=NuitkaGUI.exe', '--output-dir=dist', 'main.py'
-          )
-          Write-Host "nuitka $($flags -join ' ')"
-          python -m nuitka @flags
-
-      # 其他 (Ubuntu+gcc/Windows+GCC)
       - name: nuitka build
-        if: matrix.needs-vcvars == false
         shell: bash
         run: |
           IS_LINUX="${{ runner.os }}"
@@ -123,9 +122,7 @@ jobs:
             --standalone --onefile --enable-plugin=pyside6
             --assume-yes-for-downloads --jobs=4
           )
-          # 编译器 flag — 仅非空时追加
           [ -n "$CC_FLAG" ] && FLAGS+=("$CC_FLAG")
-          # Windows 专属
           if [ "$IS_LINUX" != "Linux" ]; then
             FLAGS+=(--windows-console-mode=disable --windows-icon-from-ico=a.ico --include-data-files=a.ico=a.ico)
             EXE="NuitkaGUI.exe"
@@ -137,34 +134,30 @@ jobs:
           echo "nuitka ${FLAGS[*]}"
           python -m nuitka "${FLAGS[@]}"
 
-     
-      - name: 验证
+      - name: 验证产物
         shell: bash
         run: |
-          IS_LINUX="${{ runner.os }}"
-          if [ "$IS_LINUX" = "Linux" ]; then
+          if [ "${{ runner.os }}" = "Linux" ]; then
             test -f dist/NuitkaGUI || { echo "FAIL: no binary"; exit 1; }
             file dist/NuitkaGUI | grep -q ELF && echo "ELF OK"
-            ldd dist/NuitkaGUI | grep "not found" || true
           else
             test -f dist/NuitkaGUI.exe || { echo "FAIL: no exe"; exit 1; }
             ls -lh dist/NuitkaGUI.exe
           fi
 
-      #  启动测试
-      - name: 冒烟测试启动
+      - name: 冒烟启动 (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get install -y xvfb
           timeout 6 xvfb-run -a ./dist/NuitkaGUI || true
 
-      - name: 冒烟测试(Windows)
+      - name: 冒烟启动 (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh 
+        shell: pwsh
         run: |
           $p = Start-Process dist\NuitkaGUI.exe -PassThru -WindowStyle Hidden
           Start-Sleep 5
-          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; Write-Host "OK 启动后 3s 存活" }
+          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; Write-Host "OK 启动后 5s 存活" }
 
       - uses: actions/upload-artifact@v7
         with:

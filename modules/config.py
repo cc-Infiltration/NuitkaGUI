@@ -62,7 +62,8 @@ def load_config():
         digest_path = CONFIG_PATH + ".sha256"
         if os.path.isfile(digest_path):
             try:
-                expected = open(digest_path, "r", encoding="ascii").read().strip()
+                with open(digest_path, "r", encoding="ascii") as df:
+                    expected = df.read().strip()
             except OSError:
                 expected = ""
             actual = _sha256_of_bytes(raw)
