@@ -44,6 +44,17 @@ _EXTRA_ARGS_BLOCKLIST = frozenset([
 # 可运行 `python -m nuitka` 的解释器路径(解析后缓存)
 _PYTHON_EXE = None
 
+# 用户在本工具「解释器」页手选的解释器 (完整路径); None = 自动探测
+_PYTHON_OVERRIDE = None
+
+
+def set_python_override(path):
+    """设置手选解释器; 传 None 恢复自动探测。"""
+    global _PYTHON_OVERRIDE, _PYTHON_EXE
+    _PYTHON_OVERRIDE = os.path.normpath(path) if path else None
+    _PYTHON_EXE = None  # 作废缓存, 下次按新设置重新探测
+
+
 # 当前仍在跑的 Nuitka 子进程 (GUI 退出时需硬杀进程树)
 _ACTIVE_PROCS = []
 _ACTIVE_LOCK = threading.Lock()
@@ -141,6 +152,9 @@ def resolve_python():
     结果缓存, 避免每次打包都探测。
     """
     global _PYTHON_EXE
+    # 手选优先: 直接用完整路径, 不管它装在什么位置
+    if _PYTHON_OVERRIDE:
+        return _PYTHON_OVERRIDE
     if _PYTHON_EXE:
         return _PYTHON_EXE
     for cand in _python_candidates():

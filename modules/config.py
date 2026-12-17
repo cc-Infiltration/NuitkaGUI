@@ -35,6 +35,7 @@ DEFAULT_CONFIG = {
     "file_description": "",
     "copyright": "",
     "extra_args": "",
+    "python": "",                # 手选的 Python 解释器完整路径; 留空 = 自动探测
     "theme": "light",            # light / dark
     "custom_compiler_dirs": [],  # 用户手动指定的编译器搜索目录 (自定义 VS/MinGW 安装路径)
 }

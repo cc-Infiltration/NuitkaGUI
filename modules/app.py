@@ -18,14 +18,17 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox,
     QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHeaderView,
-    QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox,
-    QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSpinBox,
-    QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QToolTip,
-    QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QScrollArea,
+    QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
+    QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
 from . import deps
-from .builder import build_command, run_build, stop_active_builds
+from .builder import (
+    build_command, resolve_python, run_build, set_python_override,
+    stop_active_builds,
+)
 from .config import DEFAULT_CONFIG, DEFAULT_SCRIPT, load_config, save_config
 
 
@@ -108,9 +111,6 @@ PLUGIN_GROUPS = (
         ("data-files", "自动包含已安装包内的数据文件"),
     )),
 )
-
-# 扁平插件名列表 (保持兼容: 配置读取/收藏等按名字索引)
-PLUGIN_OPTIONS = [name for _, plugins in PLUGIN_GROUPS for name, _ in plugins]
 
 MODE_OPTIONS = (
     ("onefile", "单文件打包"),
@@ -341,6 +341,7 @@ TAB_SPECS = (
     ("数据与模块", "_build_data_tab"),
     ("元信息", "_build_win_tab"),
     ("高级", "_build_advanced_tab"),
+    ("解释器", "_build_python_tab"),
 )
 
 # 行级别智能分级: stdout 行若含错误/警告关键词, 自动提升日志级别
@@ -423,6 +424,22 @@ class EnvWorker(QObject):
         self.finished.emit(deps.run_env_check())
 
 
+class PythonScanWorker(QObject):
+    """在后台线程枚举本机 Python 解释器, 不阻塞界面。"""
+
+    finished = Signal(list)
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        try:
+            items = deps.find_pythons()
+        except Exception:  # 扫描失败不能让界面的"正在扫描"卡死
+            items = []
+        self.finished.emit(items)
+
+
 class ThreeBodyIndicator(QWidget):
     """不确定进度指示器
 
@@ -453,9 +470,6 @@ class ThreeBodyIndicator(QWidget):
         else:
             self._timer.stop()
         self.update()
-
-    def isRunning(self):
-        return self._running
 
     def paintEvent(self, _event):
         if not self._running:
@@ -888,12 +902,21 @@ class NuitkaGUI(QMainWindow):
         self._worker = None
         self._env_worker = None
         self._current_task = None
-        self.env_nuitka_ok = False
+        # None=尚未检查; True=可用; False=缺失(禁用打包按钮)
+        self.env_nuitka_ok = None
         self.env_compiler_ok = False
         self.theme = "light"
         self.log_colors = LOG_COLOR_SETS["light"]
         self._built_tabs = set()
         self._pending_cfg = None
+
+        # 解释器页: 手选路径 / 已发现列表 / 后台扫描状态
+        self._python_choice = ""
+        self.pythons = []
+        self._python_scanning = False
+        self._python_scanned = False
+        self._python_scan_worker = None
+        self._filling_pythons = False
 
         cfg = load_config()
         self.theme = cfg.get("theme", "light")
@@ -1093,6 +1116,8 @@ class NuitkaGUI(QMainWindow):
             self.ed_copyright.setText(cfg.get("copyright", ""))
         elif idx == 4:  # 高级
             self.ed_extra.setText(cfg.get("extra_args", ""))
+        elif idx == 5:  # 解释器
+            self._refresh_python_tab()
 
     def _build_plugin_tab(self):
         scroll, content = self._scrollable()
@@ -1386,6 +1411,207 @@ class NuitkaGUI(QMainWindow):
         layout.addStretch()
         return scroll
 
+    def _build_python_tab(self):
+        scroll, content = self._scrollable()
+        # 长路径不允许把内容区横向撑开 (否则整个页签出现横向滚动条)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(16, 14, 16, 16)
+        layout.setSpacing(10)
+
+        # 当前使用的解释器
+        cur_group = QGroupBox("Python 解释器")
+        cur_box = QVBoxLayout(cur_group)
+        cur_box.setContentsMargins(12, 16, 12, 12)
+        cur_box.setSpacing(8)
+        self.lbl_python_current = QLabel()
+        self.lbl_python_current.setWordWrap(True)
+        self.lbl_python_current.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_python_current.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lbl_python_current.setStyleSheet("font-family:Consolas;")
+        cur_box.addWidget(self.lbl_python_current)
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_pick = QPushButton("选择解释器")
+        btn_pick.clicked.connect(self._pick_python)
+        btn_rescan = QPushButton("重新扫描")
+        btn_rescan.clicked.connect(self._rescan_pythons)
+        btn_row.addWidget(btn_pick)
+        btn_row.addWidget(btn_rescan)
+        btn_row.addStretch()
+        cur_box.addLayout(btn_row)
+        hint = QLabel("打包、环境检查与插件扫描都使用这里选定的解释器; "
+                      "Auto 按当前解释器、PATH、常见安装目录的顺序自动探测。")
+        hint.setProperty("hint", True)
+        hint.setWordWrap(True)
+        hint.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        cur_box.addWidget(hint)
+        layout.addWidget(cur_group)
+
+        # 已找到的解释器 (后台扫描, 结果按版本号从高到低)
+        found_group = QGroupBox("已找到的解释器")
+        found_box = QVBoxLayout(found_group)
+        found_box.setContentsMargins(12, 16, 12, 12)
+        found_box.setSpacing(8)
+        self.lbl_python_scan = QLabel()
+        self.lbl_python_scan.setProperty("hint", True)
+        self.lbl_python_scan.setWordWrap(True)
+        found_box.addWidget(self.lbl_python_scan)
+        self.lst_pythons = QListWidget()
+        self.lst_pythons.setMinimumHeight(110)
+        self.lst_pythons.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.lst_pythons.setWordWrap(True)
+        self.lst_pythons.currentRowChanged.connect(self._on_python_row_changed)
+        found_box.addWidget(self.lst_pythons, 1)
+        layout.addWidget(found_group, 1)
+
+        self._refresh_python_tab()
+        return scroll
+
+    # ---------- 解释器页 ----------
+    def _refresh_python_tab(self):
+        """刷新当前解释器显示、候选列表; 页签未构建时安全跳过。"""
+        self._refresh_python_current()
+        if not hasattr(self, "lst_pythons"):
+            return
+        self._fill_python_list()
+        if not self._python_scanned and not self._python_scanning:
+            self._start_python_scan()
+
+    def _refresh_python_current(self):
+        """显示"当前使用"的解释器; 已扫描到该解释器时附带版本号。"""
+        if not hasattr(self, "lbl_python_current"):
+            return
+        current = resolve_python()
+        if not current:
+            self.lbl_python_current.setText("当前使用: 未找到可用的 Python 解释器 (需已安装 Nuitka)")
+            self.lbl_python_current.setStyleSheet(
+                "font-family:Consolas;color:#d11f1f;")
+            return
+        self.lbl_python_current.setStyleSheet("font-family:Consolas;")
+        ver = next((i["version"] for i in self.pythons
+                    if os.path.normcase(i["path"]) == os.path.normcase(current)), "")
+        prefix = ("Python %s  " % ver) if ver else ""
+        self.lbl_python_current.setText("当前使用: %s%s" % (prefix, current))
+
+    def _fill_python_list(self):
+        """把扫描结果填入列表, 并选中当前配置的解释器 (空路径 = Auto)。"""
+        if not hasattr(self, "lst_pythons"):
+            return
+        self._filling_pythons = True
+        try:
+            self.lst_pythons.clear()
+            auto_text = "Auto  自动探测 (当前解释器 / PATH 优先)"
+            auto_item = QListWidgetItem(auto_text)
+            auto_item.setData(Qt.ItemDataRole.UserRole, "")
+            self.lst_pythons.addItem(auto_item)
+            for info in self.pythons:
+                item = QListWidgetItem("%s   %s   [%s]" % (
+                    info["version"], info["path"], info["source"]))
+                item.setData(Qt.ItemDataRole.UserRole, info["path"])
+                item.setToolTip(info["path"])
+                self.lst_pythons.addItem(item)
+            # 选中当前使用的解释器; 手选路径不在列表里时不选中任何项
+            target = os.path.normcase(self._python_choice) if self._python_choice else ""
+            row = -1
+            for i in range(self.lst_pythons.count()):
+                data = self.lst_pythons.item(i).data(Qt.ItemDataRole.UserRole) or ""
+                if os.path.normcase(data) == target:
+                    row = i
+                    break
+            self.lst_pythons.setCurrentRow(row)
+        finally:
+            self._filling_pythons = False
+        if self._python_scanning:
+            return
+        if self.pythons:
+            self.lbl_python_scan.setText(
+                "共发现 %d 个解释器, 按版本号从高到低排列。" % len(self.pythons))
+        elif self._python_scanned:
+            self.lbl_python_scan.setText("未找到可用的 Python 解释器。")
+        else:
+            self.lbl_python_scan.setText("")
+
+    def _start_python_scan(self):
+        if self._python_scanning:
+            return
+        self._python_scanning = True
+        self._python_scanned = False
+        if hasattr(self, "lbl_python_scan"):
+            self.lbl_python_scan.setText("正在扫描本机 Python 解释器...")
+        if hasattr(self, "lst_pythons"):
+            self.lst_pythons.setEnabled(False)
+        worker = PythonScanWorker()
+        worker.finished.connect(self._on_python_scan_done)
+        self._python_scan_worker = worker  # 保持引用, 防止扫描中被回收
+        worker.start()
+
+    def _on_python_scan_done(self, pythons):
+        self._python_scanning = False
+        self._python_scanned = True
+        self.pythons = list(pythons or [])
+        if hasattr(self, "lst_pythons"):
+            self.lst_pythons.setEnabled(True)
+        self._refresh_python_tab()
+
+    def _on_python_row_changed(self, row):
+        if self._filling_pythons or row < 0:
+            return
+        item = self.lst_pythons.item(row)
+        if item is None:
+            return
+        self._set_python_choice(item.data(Qt.ItemDataRole.UserRole) or "")
+
+    def _set_python_choice(self, path):
+        """切换解释器: 空字符串 = 自动探测; 否则为完整路径。"""
+        path = (path or "").strip()
+        if path == self._python_choice:
+            return
+        self._python_choice = path
+        self._log("========== 解释器 ==========", "cmd")
+        if path:
+            set_python_override(path)
+            self._log("已切换为: %s" % path, "ok")
+            self._log("建议重新执行环境检查, 确认该解释器已安装 Nuitka", "warn")
+        else:
+            set_python_override(None)
+            self._log("已切换为自动探测 (当前解释器 / PATH 优先)", "ok")
+        # 插件列表依赖所选解释器里的 Nuitka, 作废后下次进入插件页签时重建
+        self._invalidate_plugin_tab()
+        self._refresh_python_current()
+
+    def _invalidate_plugin_tab(self):
+        """作废已构建的插件页签, 使其按新解释器重新扫描。"""
+        if 1 not in self._built_tabs:
+            return
+        page = self.tabs.widget(1)
+        self.tabs.removeTab(1)
+        if page is not None:
+            page.setParent(None)
+            page.deleteLater()
+        self.tabs.insertTab(1, QWidget(), TAB_SPECS[1][0])
+        self._built_tabs.discard(1)
+        self.plugin_checks = {}
+
+    def _rescan_pythons(self):
+        self._python_scanned = False
+        self._start_python_scan()
+
+    def _pick_python(self):
+        """手动选择解释器 (允许任意目录下的可执行文件)。"""
+        start = os.path.dirname(resolve_python() or "")
+        flt = ("Python 解释器 (*.exe);;所有文件 (*)" if os.name == "nt"
+               else "所有文件 (*)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 Python 解释器", start, flt)
+        if path:
+            self._set_python_choice(path)
+            self._refresh_python_tab()
+
     def _build_menu(self):
         menubar = self.menuBar()
         file_menu = menubar.addMenu("文件")
@@ -1455,6 +1681,7 @@ class NuitkaGUI(QMainWindow):
             "file_description": self.ed_description.text().strip(),
             "copyright": self.ed_copyright.text().strip(),
             "extra_args": self.ed_extra.text().strip(),
+            "python": self._python_choice,
             "theme": self.theme,
         })
         return cfg
@@ -1471,6 +1698,9 @@ class NuitkaGUI(QMainWindow):
         self.rb_console_no.setChecked(not bool(cfg.get("console", True)))
         self.ed_icon.setText(cfg.get("icon", ""))
         self.theme = cfg.get("theme", "light")
+        # 配置里手选的解释器同步到全局, 否则探测与打包仍用旧解释器
+        self._python_choice = (cfg.get("python") or "").strip()
+        set_python_override(self._python_choice or None)
         # 已构建页签的控件
         for i in range(len(TAB_SPECS)):
             if i in self._built_tabs:
@@ -1534,7 +1764,7 @@ class NuitkaGUI(QMainWindow):
         doc = self.log_text.document()
         keywords = ("fatal", "traceback", "error:", "  error ", "exception")
         for i in range(doc.blockCount()):
-            text = doc.block(i).text().lower()
+            text = doc.findBlockByNumber(i).text().lower()
             if any(k in text for k in keywords):
                 cursor = QTextCursor(doc)
                 cursor.movePosition(QTextCursor.MoveOperation.Start)
@@ -1643,6 +1873,7 @@ class NuitkaGUI(QMainWindow):
             self.btn_mingw.setText("下载 MinGW64")
             self.btn_mingw.setToolTip("")
         self.btn_mingw.setEnabled(not self.env_compiler_ok)
+        self._sync_build_enabled()
         if errors:
             self.lbl_status.setText("环境检查: 存在 %d 个错误" % errors)
             self._log("环境检查: 存在 %d 个错误, 请按上方建议修复 (另有 %d 个警告)。"
@@ -1748,7 +1979,7 @@ class NuitkaGUI(QMainWindow):
 
     def _set_building(self, building):
         self.building = building
-        self.btn_start.setEnabled(not building)
+        self._sync_build_enabled()
         self.btn_cancel.setEnabled(building)
         self.btn_env.setEnabled(not building)
         self.btn_mingw.setEnabled(not building and not self.env_compiler_ok)
@@ -1758,6 +1989,13 @@ class NuitkaGUI(QMainWindow):
             self.lbl_status.setText("正在处理, 请稍候...")
         else:
             self.progress.setRunning(False)
+
+    def _sync_build_enabled(self):
+        """Nuitka 缺失时把「开始打包」置灰, 避免必然失败的构建。"""
+        missing = self.env_nuitka_ok is False
+        self.btn_start.setEnabled(not self.building and not missing)
+        self.btn_start.setToolTip(
+            "未检测到可用的 Nuitka, 请先安装/升级后再打包" if missing else "")
 
     def _on_output(self, line):
         # 行级别智能分级: stdout 里的 FATAL/ERROR/WARNING 自动上色

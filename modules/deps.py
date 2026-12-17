@@ -88,8 +88,159 @@ def _parse_version(text):
 
 
 def check_python():
-    """返回 Python 版本字符串。"""
-    return sys.version.split()[0]
+    """返回 "版本 (解释器)", 必须与实际打包用的是同一个解释器, 避免多套 Python 窜台。"""
+    python = resolve_python()
+    if not python:
+        # 未找到可打包的解释器时退回当前进程版本 (不再启动子进程, 避免打包产物自我拉起)
+        return sys.version.split()[0]
+    ver = ""
+    proc = _probe([python, "-c", "import sys;print(sys.version.split()[0])"], timeout=10)
+    if proc and proc.returncode == 0 and proc.stdout.strip():
+        ver = _first_line(proc.stdout)
+    return "%s  (%s)" % (ver or sys.version.split()[0], python)
+
+
+def _probe_native(cmd, timeout=10):
+    """探测系统原生命令 (py / where / reg): 输出不是 UTF-8, 用 ANSI 代码页解码并容错。"""
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["encoding"] = "mbcs"
+    try:
+        return subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, errors="replace",
+            creationflags=CREATE_NO_WINDOW, **kwargs)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _pythons_in_subdirs(base):
+    """基目录下形如 pythonXXX 的子目录里的 python.exe (常见安装位置)。"""
+    found = []
+    try:
+        entries = list(os.scandir(base))
+    except OSError:
+        return found
+    for entry in entries:
+        try:
+            if not entry.is_dir() or not entry.name.lower().startswith("python"):
+                continue
+        except OSError:
+            continue
+        exe = os.path.join(entry.path, "python.exe")
+        if os.path.isfile(exe):
+            found.append((exe, "常见安装目录"))
+    return found
+
+
+def _python_version(python):
+    """探测解释器版本; 无法执行(如商店占位程序)时返回空串。"""
+    proc = _probe([python, "-c", "import sys;print(sys.version.split()[0])"], timeout=10)
+    if proc and proc.returncode == 0 and proc.stdout.strip():
+        return _first_line(proc.stdout)
+    return ""
+
+
+def _version_key(text):
+    """把 "3.12.4" 转成可数值比较的元组, 解析失败按 0 处理。"""
+    parts = []
+    for x in (text or "").split("."):
+        try:
+            parts.append(int(x))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts)
+
+
+def find_pythons():
+    """多来源枚举本机 Python 解释器, 返回 [{'path','version','source'}, ...]。
+
+    来源: py 启动器登记 / PATH / 注册表 / 常见安装目录;
+    只保留能实际执行并输出版本的解释器 (排除 py.exe 启动器与商店占位程序),
+    按版本号数值降序 (字符串比较会把 3.8 排在 3.12 前面)。
+    """
+    cands = []  # (解释器路径, 来源)
+
+    if os.name == "nt":
+        # py 启动器登记的所有版本, 自带完整路径
+        py = shutil.which("py")
+        if py:
+            proc = _probe_native([py, "-0p"])
+            if proc and proc.stdout:
+                for m in re.finditer(r"(?i)([A-Za-z]:\\[^\r\n]*?pythonw?\.exe)",
+                                     proc.stdout):
+                    cands.append((m.group(1).strip(), "py 启动器"))
+        # where 枚举 PATH 中所有同名解释器 (不含 py.exe: 它是启动器不是解释器)
+        for name in ("python.exe", "python3.exe"):
+            proc = _probe_native(["where", name])
+            if proc and proc.stdout:
+                for line in proc.stdout.splitlines():
+                    p = line.strip()
+                    if os.path.isfile(p):
+                        cands.append((p, "PATH"))
+        # 注册表: 官方安装器登记, 即使没加进 PATH 也能找到
+        for root in (r"HKLM\SOFTWARE\Python\PythonCore",
+                     r"HKCU\SOFTWARE\Python\PythonCore",
+                     r"HKLM\SOFTWARE\WOW6432Node\Python\PythonCore"):
+            proc = _probe_native(
+                ["reg", "query", root, "/s", "/v", "ExecutablePath"])
+            if proc and proc.stdout:
+                for m in re.finditer(r"(?im)^\s+ExecutablePath\s+REG_\w+\s+(.+)$",
+                                     proc.stdout):
+                    cands.append((m.group(1).strip(), "注册表"))
+        # 常见安装目录
+        bases = []
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            bases.append(os.path.join(local, "Programs", "Python"))
+        for var in ("ProgramFiles", "USERPROFILE"):
+            base = os.environ.get(var)
+            if base:
+                bases.append(base)
+        for base in bases:
+            cands.extend(_pythons_in_subdirs(base))
+        cands.extend(_pythons_in_subdirs("C:\\"))
+    else:
+        for name in ("python3", "python"):
+            p = shutil.which(name)
+            if p:
+                cands.append((p, "PATH"))
+        # 发行版常见位置里的 python3 / python3.12 本体 (排除 python3-config 这类工具)
+        for d in ("/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/opt/python/bin"):
+            try:
+                names = os.listdir(d)
+            except OSError:
+                continue
+            for name in names:
+                if re.fullmatch(r"python3(?:\.\d+)?", name):
+                    p = os.path.join(d, name)
+                    if os.path.isfile(p):
+                        cands.append((p, "常见目录"))
+
+    # 去重 (同一解释器只留第一条来源), 探测失败的跳过
+    out = []
+    seen = set()
+    for path, source in cands:
+        if not os.path.isfile(path):
+            continue
+        # 启动器不是解释器, 列表只保留真实的 python
+        if os.path.basename(path).lower() in ("py.exe", "py"):
+            continue
+        # WindowsApps 下是商店占位程序, 执行会拉起商店, 直接排除
+        if "\\windowsapps\\" in path.lower():
+            continue
+        key = os.path.normcase(os.path.abspath(path))
+        if key in seen:
+            continue
+        seen.add(key)
+        version = _python_version(path)
+        if not version:
+            continue
+        # Nuitka 只支持 Python 3, 发行版上的 python2 不纳入列表
+        if os.name != "nt" and not version.startswith("3."):
+            continue
+        out.append({"path": path, "version": version, "source": source})
+    out.sort(key=lambda i: _version_key(i["version"]), reverse=True)
+    return out
 
 
 def check_upx():
@@ -313,19 +464,33 @@ def find_msvc(extra_dirs=None):
 def check_nuitka():
     """检测 Nuitka 是否可运行, 返回 (是否可用, 版本/描述)
 
-    优先读取安装元数据(快速且无副作用); 回退执行 nuitka --version,
+    检查的是实际打包用的解释器 (resolve_python), 手选解释器后不会窜台。
+    同一解释器优先读取安装元数据(快速且无副作用); 否则执行 nuitka --version,
     只要输出中包含版本号(即使因缓存目录权限输出 FATAL)也视为已安装
     """
-    try:
-        from importlib.metadata import version
-        ver = version("nuitka")
-        if ver:
-            return True, ver
-    except Exception:
-        pass
-    proc = _probe([sys.executable, "-m", "nuitka", "--version"])
-    if proc and proc.stdout:
-        ver = _parse_version(proc.stdout)
+    python = resolve_python()
+    same_process = bool(python) and os.path.normcase(os.path.abspath(python)) == \
+        os.path.normcase(os.path.abspath(sys.executable))
+    if python is None or same_process:
+        try:
+            from importlib.metadata import version
+            ver = version("nuitka")
+            if ver:
+                return True, ver
+        except Exception:
+            pass
+    python = python or sys.executable
+    # 选用的解释器不是当前进程时, 用它的元数据快查 (无副作用)
+    if not same_process:
+        proc = _probe([python, "-c",
+                       "import importlib.metadata as m;print(m.version('nuitka'))"],
+                      timeout=15)
+        if proc and proc.returncode == 0 and proc.stdout.strip():
+            return True, _first_line(proc.stdout)
+    proc = _probe([python, "-m", "nuitka", "--version"])
+    if proc:
+        # 缓存目录不可写时版本号可能随 FATAL 一起打到 stderr, 合并后再解析
+        ver = _parse_version("%s\n%s" % (proc.stdout or "", proc.stderr or ""))
         if ver:
             return True, ver
     return False, "未检测到"
@@ -424,10 +589,23 @@ _PLUGIN_SCAN_LIMIT_BYTES = 1024 * 1024
 
 
 def _nuitka_package_dir():
-    """定位 nuitka 包目录; 未安装返回 None。
+    """定位所选解释器 (resolve_python) 的 nuitka 包目录; 未安装返回 None。
 
+    插件列表必须与打包用的是同一套 Nuitka, 多套 Python 时不窜台;
     用 find_spec 只查询不导入, 避免执行 nuitka/__init__.py。
     """
+    python = resolve_python()
+    if python:
+        code = ("import importlib.util as u\n"
+                "s = u.find_spec('nuitka')\n"
+                "print(s.submodule_search_locations[0] "
+                "if s and s.submodule_search_locations else '')\n")
+        proc = _probe([python, "-c", code], timeout=15)
+        if proc and proc.returncode == 0:
+            d = _first_line(proc.stdout)
+            if d and os.path.isdir(d):
+                return d
+        return None
     try:
         spec = importlib.util.find_spec("nuitka")
     except (ImportError, ValueError):
