@@ -484,8 +484,9 @@ def run_build(log_queue, stop_event, cfg):
 
     cmd, blocked_flags = build_command(cfg)
     if not cmd:
-        log_queue.put(("error", "找不到可用的 Python 解释器(需已安装 Nuitka)。"
-                               "请安装 Python 后执行: pip install nuitka"))
+        log_queue.put(("error", "还没有找到可用的 Python 解释器（需要先安装 Nuitka）。"
+                               "请安装 Python 后执行 pip install nuitka，"
+                               "或在「解释器」页选择一个已装好 Nuitka 的解释器。"))
         log_queue.put(("done", -1))
         return
     if blocked_flags:

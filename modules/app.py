@@ -1132,22 +1132,22 @@ class NuitkaGUI(QMainWindow):
         info.setProperty("hint", True)
         info.setWordWrap(True)
         if available:
-            info.setText("已自动发现 %d 个插件 (Nuitka %s)。Nuitka 升级新增的插件"
-                         "会自动出现在「其他」组, 已移除的插件不再显示。"
+            info.setText("已自动发现 %d 个插件（Nuitka %s）。以后升级 Nuitka 时新增的插件"
+                         "会自动出现在「其他」分组，已移除的插件不再显示。"
                          % (len(available), nuitka_ver if ok_nuitka else "未知版本"))
         else:
-            info.setText("未能自动发现插件 (未检测到 Nuitka 安装), 暂时显示内置列表;"
-                         " 安装 Nuitka 后重启本工具即切换为自动发现。")
+            info.setText("暂时没能自动发现插件（未检测到可用的 Nuitka），当前显示的是内置列表；"
+                         "安装 Nuitka 后重启本工具即可自动发现。")
         layout.addWidget(info)
 
         # 智能勾选: 分析主脚本 AST import, 自动勾选匹配的 Nuitka 插件
         smart_row = QHBoxLayout()
         smart_row.setSpacing(8)
-        self.btn_smart_plugins = QPushButton("🔍 智能勾选 (分析主脚本 import)")
+        self.btn_smart_plugins = QPushButton("智能勾选 (分析主脚本 import)")
         self.btn_smart_plugins.setToolTip(
-            "对主脚本做 AST 静态分析 (不执行代码), "
-            "识别 tkinter/PySide6/numpy 等依赖, 自动勾选对应插件。\n"
-            "不影响您已手动勾选/取消的其他插件。")
+            "对主脚本做 AST 静态分析（不会执行代码），"
+            "识别 tkinter、PySide6、numpy 等依赖并自动勾选对应的插件。\n"
+            "已经手动勾选或取消的插件不会被改动。")
         self.btn_smart_plugins.clicked.connect(self._smart_toggle_plugins)
         smart_row.addWidget(self.btn_smart_plugins)
         smart_row.addStretch()
@@ -1213,12 +1213,12 @@ class NuitkaGUI(QMainWindow):
         if not script:
             QMessageBox.information(
                 self, "智能勾选",
-                "请先在顶部选择主脚本 (.py 文件), 再点智能勾选。")
+                "请先在顶部选择主脚本（.py 文件），再点「智能勾选」。")
             return
         if not os.path.isfile(script):
             QMessageBox.warning(
                 self, "智能勾选",
-                "主脚本文件不存在:\n%s\n\n请重新选择后重试。" % script)
+                "主脚本文件不存在：\n%s\n\n请重新选择后再试。" % script)
             return
 
         self.btn_smart_plugins.setEnabled(False)
@@ -1247,7 +1247,7 @@ class NuitkaGUI(QMainWindow):
 
         # 恢复按钮状态
         self.btn_smart_plugins.setEnabled(True)
-        self.btn_smart_plugins.setText("🔍 智能勾选 (分析主脚本 import)")
+        self.btn_smart_plugins.setText("智能勾选 (分析主脚本 import)")
 
         # 写日志 + 弹窗反馈
         mods = deps.analyze_script_imports(script)
@@ -1262,17 +1262,17 @@ class NuitkaGUI(QMainWindow):
             self._log("已勾选 %d 个插件 (保持不变): %s"
                       % (len(already_checked), ", ".join(already_checked)), "normal")
         if not suggested:
-            self._log("未匹配到任何 Nuitka 插件 (import 中无 GUI/数据科学/网络依赖)", "warn")
+            self._log("没有匹配到可自动勾选的插件 (import 里没有 GUI、数据科学或网络依赖)", "warn")
 
         # 简短弹窗结果
         lines = ["智能勾选完成。"]
         lines.append("")
         if newly_checked:
-            lines.append("本次新增勾选: %s" % ", ".join(newly_checked))
+            lines.append("本次新增勾选：%s" % ", ".join(newly_checked))
         if already_checked:
-            lines.append("已勾选 (保持): %s" % ", ".join(already_checked))
+            lines.append("原本已勾选：%s" % ", ".join(already_checked))
         if not suggested:
-            lines.append("未匹配到可自动勾选的插件。")
+            lines.append("没有匹配到可自动勾选的插件。")
         QMessageBox.information(self, "智能勾选", "\n".join(lines))
 
     def _build_basic_tab(self):
@@ -1310,7 +1310,7 @@ class NuitkaGUI(QMainWindow):
         opt_form.addWidget(self.spin_jobs, 0, 3)
         self.chk_remove = QCheckBox("清理旧构建缓存")
         opt_form.addWidget(self.chk_remove, 1, 0, 1, 2)
-        hint = QLabel("自动确认依赖下载已启用 (--assume-yes-for-downloads)")
+        hint = QLabel("已自动确认依赖下载（--assume-yes-for-downloads）")
         hint.setProperty("hint", True)
         opt_form.addWidget(hint, 1, 2, 1, 2)
         layout.addWidget(opt_group)
@@ -1361,9 +1361,9 @@ class NuitkaGUI(QMainWindow):
                 self.data_mode_hint.setVisible(False)
             else:
                 self.data_mode_hint.setText(
-                    "数据目录/文件仅在单文件打包 (--onefile) 模式下有效。"
-                    "当前模式「%s」已停用填写, 切换到单文件模式后恢复; "
-                    "已添加的条目会保留, 不会丢失。"
+                    "数据目录和文件只在单文件打包（--onefile）时生效。"
+                    "当前模式「%s」下暂时不能编辑，切回单文件模式即可继续；"
+                    "已经添加的条目会原样保留。"
                     % self.cb_mode.currentText())
                 self.data_mode_hint.setVisible(True)
 
@@ -1391,8 +1391,8 @@ class NuitkaGUI(QMainWindow):
         form.addRow("产品版本:", self.ed_product_version)
         form.addRow("文件描述:", self.ed_description)
         form.addRow("版权信息:", self.ed_copyright)
-        hint = QLabel("提示: 这些信息会写入打包产物的 Windows 文件属性中。"
-                      "版本号仅支持数字与点, 如 1.0.0。")
+        hint = QLabel("这些信息会写入打包产物的 Windows 文件属性。"
+                      "版本号只支持数字和点，例如 1.0.0。")
         hint.setProperty("hint", True)
         form.addRow(hint)
         return scroll
@@ -1402,10 +1402,10 @@ class NuitkaGUI(QMainWindow):
         layout = QVBoxLayout(content)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(8)
-        layout.addWidget(QLabel("附加参数 (空格分隔, 需带 -- 前缀):"))
+        layout.addWidget(QLabel("附加参数（空格分隔，需要以 -- 开头）："))
         self.ed_extra = QLineEdit()
         layout.addWidget(self.ed_extra)
-        hint = QLabel("示例: --python-flag=no_site  --windows-uac-admin  --nofollow-import-to=tkinter")
+        hint = QLabel("例如：--python-flag=no_site  --windows-uac-admin  --nofollow-import-to=tkinter")
         hint.setProperty("hint", True)
         layout.addWidget(hint)
         layout.addStretch()
@@ -1442,8 +1442,8 @@ class NuitkaGUI(QMainWindow):
         btn_row.addWidget(btn_rescan)
         btn_row.addStretch()
         cur_box.addLayout(btn_row)
-        hint = QLabel("打包、环境检查与插件扫描都使用这里选定的解释器; "
-                      "Auto 按当前解释器、PATH、常见安装目录的顺序自动探测。")
+        hint = QLabel("打包、环境检查与插件扫描都会使用这里选定的解释器；"
+                      "Auto 表示优先使用当前解释器，其次是 PATH 和常见安装目录。")
         hint.setProperty("hint", True)
         hint.setWordWrap(True)
         hint.setSizePolicy(
@@ -1488,7 +1488,7 @@ class NuitkaGUI(QMainWindow):
             return
         current = resolve_python()
         if not current:
-            self.lbl_python_current.setText("当前使用: 未找到可用的 Python 解释器 (需已安装 Nuitka)")
+            self.lbl_python_current.setText("当前使用：还没有找到可用的 Python 解释器（需要先安装 Nuitka）")
             self.lbl_python_current.setStyleSheet(
                 "font-family:Consolas;color:#d11f1f;")
             return
@@ -1496,7 +1496,7 @@ class NuitkaGUI(QMainWindow):
         ver = next((i["version"] for i in self.pythons
                     if os.path.normcase(i["path"]) == os.path.normcase(current)), "")
         prefix = ("Python %s  " % ver) if ver else ""
-        self.lbl_python_current.setText("当前使用: %s%s" % (prefix, current))
+        self.lbl_python_current.setText("当前使用：%s%s" % (prefix, current))
 
     def _fill_python_list(self):
         """把扫描结果填入列表, 并选中当前配置的解释器 (空路径 = Auto)。"""
@@ -1505,7 +1505,7 @@ class NuitkaGUI(QMainWindow):
         self._filling_pythons = True
         try:
             self.lst_pythons.clear()
-            auto_text = "Auto  自动探测 (当前解释器 / PATH 优先)"
+            auto_text = "Auto  自动探测（当前解释器 / PATH 优先）"
             auto_item = QListWidgetItem(auto_text)
             auto_item.setData(Qt.ItemDataRole.UserRole, "")
             self.lst_pythons.addItem(auto_item)
@@ -1530,9 +1530,9 @@ class NuitkaGUI(QMainWindow):
             return
         if self.pythons:
             self.lbl_python_scan.setText(
-                "共发现 %d 个解释器, 按版本号从高到低排列。" % len(self.pythons))
+                "共找到 %d 个 Python 解释器，已按版本从高到低排列。" % len(self.pythons))
         elif self._python_scanned:
-            self.lbl_python_scan.setText("未找到可用的 Python 解释器。")
+            self.lbl_python_scan.setText("没有找到可用的 Python 解释器。")
         else:
             self.lbl_python_scan.setText("")
 
@@ -1542,7 +1542,7 @@ class NuitkaGUI(QMainWindow):
         self._python_scanning = True
         self._python_scanned = False
         if hasattr(self, "lbl_python_scan"):
-            self.lbl_python_scan.setText("正在扫描本机 Python 解释器...")
+            self.lbl_python_scan.setText("正在扫描本机已安装的 Python 解释器…")
         if hasattr(self, "lst_pythons"):
             self.lst_pythons.setEnabled(False)
         worker = PythonScanWorker()
@@ -1575,11 +1575,11 @@ class NuitkaGUI(QMainWindow):
         self._log("========== 解释器 ==========", "cmd")
         if path:
             set_python_override(path)
-            self._log("已切换为: %s" % path, "ok")
-            self._log("建议重新执行环境检查, 确认该解释器已安装 Nuitka", "warn")
+            self._log("已切换到：%s" % path, "ok")
+            self._log("建议重新点一次「环境检查」，确认这个解释器里已经装好 Nuitka。", "warn")
         else:
             set_python_override(None)
-            self._log("已切换为自动探测 (当前解释器 / PATH 优先)", "ok")
+            self._log("已改为自动探测（优先使用当前解释器，其次 PATH）", "ok")
         # 插件列表依赖所选解释器里的 Nuitka, 作废后下次进入插件页签时重建
         self._invalidate_plugin_tab()
         self._refresh_python_current()
@@ -1781,7 +1781,8 @@ class NuitkaGUI(QMainWindow):
     def _preview_command(self):
         cmd, blocked = build_command(self._collect_config())
         if not cmd:
-            self._log("找不到可用的 Python 解释器(需已安装 Nuitka)", "error")
+            self._log("还没有找到可用的 Python 解释器。请先在「解释器」页选择正确的解释器，"
+                      "并确认它已经装好 Nuitka。", "error")
             return
         if blocked:
             self._log("已忽略 UI 已管控的高级参数: %s (请使用表单对应字段)"
@@ -1833,7 +1834,7 @@ class NuitkaGUI(QMainWindow):
                 # 未安装
                 self.btn_nuitka_fix.setText("安装 Nuitka")
                 self.btn_nuitka_fix.setToolTip(
-                    "当前 Python 环境未检测到 Nuitka, 点击一键安装最新版")
+                    "当前解释器里还没有 Nuitka，点击可一键安装最新版。")
                 self.btn_nuitka_fix.setProperty("mode", "install")
                 self.btn_nuitka_fix.setVisible(True)
                 self.btn_nuitka_fix.setEnabled(True)
@@ -1841,7 +1842,8 @@ class NuitkaGUI(QMainWindow):
                 # 版本过旧
                 self.btn_nuitka_fix.setText("升级 Nuitka (%s)" % n_detail.split()[0])
                 self.btn_nuitka_fix.setToolTip(
-                    "%s, 可能导致 onefile 崩溃等问题; 点击一键升级到最新版" % n_detail)
+                    "%s。较旧的版本可能引发 onefile 崩溃等问题，"
+                    "建议点击一键升级到最新版。" % n_detail)
                 self.btn_nuitka_fix.setProperty("mode", "upgrade")
                 self.btn_nuitka_fix.setVisible(True)
                 self.btn_nuitka_fix.setEnabled(True)
@@ -1880,7 +1882,7 @@ class NuitkaGUI(QMainWindow):
                       % (errors, warns), "error")
         else:
             self.lbl_status.setText("环境检查: 通过 (警告 %d 个)" % warns)
-            self._log("环境检查: 通过 ✔ (%d 个警告)" % warns, "ok")
+            self._log("环境检查：通过（%d 个警告）" % warns, "ok")
 
     # ---------- Nuitka 一键安装/升级 ----------
     def _fix_nuitka(self):
@@ -1890,7 +1892,7 @@ class NuitkaGUI(QMainWindow):
         label = "升级 Nuitka" if upgrade else "安装 Nuitka"
 
         if self.building:
-            QMessageBox.warning(self, "提示", "正在打包中, 请稍后再试。")
+            QMessageBox.warning(self, "提示", "打包正在进行，请等这次结束后再试。")
             return
 
         self._log("========== %s ==========" % label, "cmd")
@@ -1913,7 +1915,7 @@ class NuitkaGUI(QMainWindow):
         label = "升级" if upgrade else "安装"
         self.btn_env.setEnabled(True)
         if rc == 0:
-            self._log("[Nuitka %s] 成功 ✔ 自动重新做环境检查..." % label, "ok")
+            self._log("[Nuitka %s] 完成，正在自动重新检查环境…" % label, "ok")
             QTimer.singleShot(400, self._start_env_check)
         elif rc == -2:
             self._log("[Nuitka %s] 已取消" % label, "warn")
@@ -1942,23 +1944,25 @@ class NuitkaGUI(QMainWindow):
         cfg = self._collect_config()
         script = cfg["script"]
         if not os.path.isfile(script):
-            QMessageBox.critical(self, "错误", "脚本文件不存在:\n%s" % script)
+            QMessageBox.critical(self, "错误", "主脚本文件不存在：\n%s" % script)
             return
         if not script.lower().endswith(".py"):
-            QMessageBox.warning(self, "提示", "请选择 .py 脚本文件。")
+            QMessageBox.warning(self, "提示", "主脚本需要是 .py 文件，请重新选择。")
             return
         if cfg.get("icon") and not os.path.isfile(cfg["icon"]):
             QMessageBox.critical(
                 self, "错误",
-                "图标文件不存在:\n%s\n\n请到「基本信息」→ 图标, 重新选择有效图标文件。"
+                "图标文件不存在：\n%s\n\n请到「基本选项」页的图标一栏，"
+                "重新选择一个有效的图标文件。"
                 % cfg["icon"])
             return
         if os.name == "nt" and cfg.get("icon") and not cfg["icon"].lower().endswith(".ico"):
             # Windows 下 --windows-icon-from-ico 只接受 .ico (多尺寸打包在一个文件里)
             QMessageBox.warning(
                 self, "提示",
-                "Windows 平台建议使用 .ico 格式图标 (含多种尺寸)。\n"
-                "当前选择非 .ico 文件, Nuitka 只会把它作为数据文件打进去, 不会嵌入 PE 图标。")
+                "Windows 下建议使用 .ico 图标（一个文件里包含多种尺寸）。\n"
+                "当前选择的不是 .ico 文件，Nuitka 只会把它作为数据文件一起打包，"
+                "不会嵌入可执行文件图标。")
         save_config(cfg)
         self.stop_event.clear()
         self._current_task = "build"
@@ -1995,7 +1999,8 @@ class NuitkaGUI(QMainWindow):
         missing = self.env_nuitka_ok is False
         self.btn_start.setEnabled(not self.building and not missing)
         self.btn_start.setToolTip(
-            "未检测到可用的 Nuitka, 请先安装/升级后再打包" if missing else "")
+            "当前解释器还没有可用的 Nuitka，请先点击「安装 Nuitka」，装好后再打包。"
+            if missing else "")
 
     def _on_output(self, line):
         # 行级别智能分级: stdout 里的 FATAL/ERROR/WARNING 自动上色
@@ -2020,9 +2025,9 @@ class NuitkaGUI(QMainWindow):
         if code == 0:
             self._set_status_color("#34C759")
             QTimer.singleShot(2000, lambda: self._set_status_color(None))
-            self.lbl_status.setText("打包完成 ✔")
+            self.lbl_status.setText("打包完成")
             self._log("========== 打包成功 ==========", "ok")
-            QMessageBox.information(self, "完成", "打包成功! 产物已生成到输出目录。")
+            QMessageBox.information(self, "完成", "打包成功，产物已经生成到输出目录。")
         elif code == -2:
             self._set_status_color(None)
             self.lbl_status.setText("已取消")
@@ -2046,20 +2051,20 @@ class NuitkaGUI(QMainWindow):
                 self._log("诊断: %s" % title, "error")
                 self._log("建议: %s" % fix, "warn")
             if not findings:
-                self._log("未能识别具体原因, 请查看上方日志中的 FATAL/ERROR 行。", "warn")
+                self._log("没能识别出具体原因，可以查看上方日志里的 FATAL/ERROR 行。", "warn")
             # 从日志中提取实际 File 相关错误片段 (Python traceback / C 编译错误)
             snippets = extract_error_snippets(log_plain)
             for snip in snippets:
                 self._log("文件错误: %s" % snip, "error")
 
-            lines = ["打包失败 (退出码 %s)。" % code, ""]
+            lines = ["打包没有成功（退出码 %s）。" % code, ""]
             # 诊断建议
             if findings:
                 for title, fix in findings[:2]:
                     lines.append("• %s" % title)
-                    lines.append("  建议: %s" % fix)
+                    lines.append("  建议：%s" % fix)
             else:
-                lines.append("未识别到具体原因, 请查看日志中的错误信息。")
+                lines.append("没能识别出具体原因，可以查看日志里的错误信息。")
             # 实际错误片段 (直接指向 File/行号)
             if snippets:
                 lines.append("")
@@ -2076,16 +2081,16 @@ class NuitkaGUI(QMainWindow):
     def _show_about(self):
         QMessageBox.about(
             self, "关于",
-            "Nuitka 打包工具 (PySide6)\n\n"
-            "基于 PySide6 的 Nuitka GUI, 打包任务在后台线程执行,\n"
-            "界面保持响应。\n\n"
-            "依赖: pip install nuitka PySide6\n\n"
-            "支持: 单文件/单目录/模块打包、插件、数据文件、\n"
-            "Windows 版本信息、附加参数、环境检查等。")
+            "Nuitka 打包工具（PySide6）\n\n"
+            "基于 PySide6 的 Nuitka 图形界面，打包任务在后台线程执行，\n"
+            "界面始终保持响应。\n\n"
+            "依赖：pip install nuitka PySide6\n\n"
+            "支持单文件 / 单目录 / 模块打包、插件、数据文件、\n"
+            "Windows 版本信息、附加参数与环境检查。")
 
     def closeEvent(self, event):
         if self.building:
-            if QMessageBox.question(self, "确认", "打包正在进行, 确定退出吗?") \
+            if QMessageBox.question(self, "确认", "打包正在进行，确定要退出吗？") \
                     != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return

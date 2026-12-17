@@ -497,72 +497,33 @@ def check_nuitka():
 
 
 def install_nuitka(log_queue, stop_event, upgrade=False):
-    """安装或升级 Nuitka 到 resolve_python() 返回的解释器。
+    """安装或升级 Nuitka, 并补齐打包依赖 zstandard。
 
     log_queue: queue.Queue, 接收 ("line", str) / ("ok", str) / ("error", str) / ("done", int) 四种事件。
     stop_event: threading.Event, 外部置位则立即中止。
     upgrade=True 时执行 pip install -U nuitka (升级)
     upgrade=False 时执行 pip install nuitka (全新安装)
+    安装完成后补装 onefile 压缩依赖 zstandard, 失败不影响 Nuitka 已安装的结果。
     返回 0=成功, -1=失败, -2=取消
     """
     python = resolve_python() or sys.executable
+    label = "升级" if upgrade else "安装"
     cmd = [python, "-m", "pip", "install"]
     if upgrade:
         cmd.append("-U")
     cmd.append("nuitka")
 
-    log_queue.put(("line",
-                   "[Nuitka %s] %s" %
-                   ("升级" if upgrade else "安装", " ".join(cmd))))
-    log_queue.put(("line",
-                   "[Nuitka %s] 目标解释器: %s" %
-                   ("升级" if upgrade else "安装", python)))
+    log_queue.put(("line", "[Nuitka %s] %s" % (label, " ".join(cmd))))
+    log_queue.put(("line", "[Nuitka %s] 目标解释器: %s" % (label, python)))
 
-    managed_env = False
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            encoding="utf-8", errors="replace", bufsize=1,
-            creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-        # 逐行读输出, 同时响应取消
-        assert proc.stdout is not None
-        for raw in proc.stdout:
-            if stop_event.is_set():
-                proc.kill()
-                proc.wait(timeout=5)
-                log_queue.put(("error", "[已取消] Nuitka %s 已中止" %
-                               ("升级" if upgrade else "安装")))
-                log_queue.put(("done", -2))
-                return -2
-            line = raw.rstrip()
-            if line:
-                # 记下 PEP 668 拒装, 结束后给出可执行的修复建议
-                if "externally-managed-environment" in line.lower():
-                    managed_env = True
-                log_queue.put(("line", line))
-        rc = proc.wait()
-    except (OSError, subprocess.TimeoutExpired) as e:
-        log_queue.put(("error", "[Nuitka %s] 启动 pip 失败: %s" %
-                       ("升级" if upgrade else "安装", e)))
-        log_queue.put(("done", -1))
-        return -1
-
-    if rc == 0:
-        ok, ver = check_nuitka()
-        if ok:
-            log_queue.put(("ok", "[Nuitka %s] 完成, 当前版本: %s" %
-                           ("升级" if upgrade else "安装", ver)))
-        else:
-            log_queue.put(("ok", "[Nuitka %s] pip 执行成功, 但再检测未发现 Nuitka "
-                           "(可能安装到了其他解释器)" %
-                           ("升级" if upgrade else "安装")))
-        log_queue.put(("done", 0))
-        return 0
-    else:
-        log_queue.put(("error", "[Nuitka %s] pip 退出码 %d, 请检查网络/权限后重试" %
-                       ("升级" if upgrade else "安装", rc)))
+    rc, managed_env = _run_pip(cmd, log_queue, stop_event)
+    if rc is None:
+        log_queue.put(("error", "[已取消] Nuitka %s 已中止" % label))
+        log_queue.put(("done", -2))
+        return -2
+    if rc != 0:
+        log_queue.put(("error", "[Nuitka %s] pip 退出码 %d, 请检查网络/权限后重试"
+                       % (label, rc)))
         if managed_env:
             log_queue.put(("error",
                            "[Nuitka %s] 系统 Python 受 PEP 668 保护, 禁止 pip 直装。"
@@ -570,9 +531,68 @@ def install_nuitka(log_queue, stop_event, upgrade=False):
                            ".venv/bin/pip install nuitka, 然后在「解释器」页选中 "
                            ".venv/bin/python; 或手动执行 "
                            "python3 -m pip install --break-system-packages nuitka"
-                           % ("升级" if upgrade else "安装")))
+                           % label))
         log_queue.put(("done", rc))
         return rc
+
+    ok, ver = check_nuitka()
+    if ok:
+        log_queue.put(("ok", "[Nuitka %s] 完成, 当前版本: %s" % (label, ver)))
+    else:
+        log_queue.put(("ok", "[Nuitka %s] pip 执行成功, 但再检测未发现 Nuitka "
+                       "(可能安装到了其他解释器)" % label))
+
+    # 打包依赖: zstandard (onefile 压缩); 失败不影响已装好的 Nuitka
+    dep_cmd = [python, "-m", "pip", "install", "zstandard"]
+    log_queue.put(("line", "[依赖] 安装 onefile 压缩依赖 zstandard: %s"
+                   % " ".join(dep_cmd)))
+    dep_rc, dep_managed = _run_pip(dep_cmd, log_queue, stop_event)
+    if dep_rc is None:
+        log_queue.put(("error", "[已取消] zstandard 安装已中止"))
+    elif dep_rc == 0:
+        log_queue.put(("ok", "[依赖] zstandard 已就绪"))
+    else:
+        log_queue.put(("error",
+                       "[依赖] zstandard 安装失败 (退出码 %d)。打包仍可继续, "
+                       "但 onefile 产物不会压缩, 体积和启动速度会受影响" % dep_rc))
+        if dep_managed:
+            log_queue.put(("error",
+                           "[依赖] 系统 Python 受 PEP 668 保护: 请在虚拟环境中执行 "
+                           "pip install zstandard, 或在「解释器」页选中虚拟环境的 python"))
+
+    log_queue.put(("done", 0))
+    return 0
+
+
+def _run_pip(cmd, log_queue, stop_event):
+    """执行 pip 并逐行转发日志。
+
+    返回 (退出码, 是否命中 PEP 668); 退出码为 None 表示用户取消。
+    """
+    managed = False
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            encoding="utf-8", errors="replace", bufsize=1,
+            creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            if stop_event.is_set():
+                proc.kill()
+                proc.wait(timeout=5)
+                return None, managed
+            line = raw.rstrip()
+            if line:
+                # 记下 PEP 668 拒装, 结束后给出可执行的修复建议
+                if "externally-managed-environment" in line.lower():
+                    managed = True
+                log_queue.put(("line", line))
+        return proc.wait(), managed
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log_queue.put(("error", "启动 pip 失败: %s" % e))
+        return -1, managed
 
 
 def check_zstandard():
@@ -983,7 +1003,7 @@ def check_compiler(extra_dirs=None):
     msvc_list = find_msvc(extra_dirs=extra_dirs)
     if msvc_list:
         for i, m in enumerate(msvc_list):
-            tag = " ★首选" if m.get("preferred") else ""
+            tag = " （首选）" if m.get("preferred") else ""
             detail = f"{m['display']}{tag}\n  cl: {m['path']}"
             if m["version"]:
                 detail += f"\n  编译器版本: cl {m['version']}"
@@ -1051,16 +1071,16 @@ def run_env_check(extra_dirs=None):
                 status = "warn"
                 detail = "%s (版本过旧, 建议 >= %s)" % (
                     ver, ".".join(str(x) for x in MIN_NUITKA_VERSION))
-                hint = "升级 Nuitka: pip install -U nuitka"
+                hint = "版本偏旧，建议执行 pip install -U nuitka 升级"
         except ValueError:
             pass
         items.append(("Nuitka", status, detail, hint))
     else:
-        hint = "请安装: pip install nuitka (官方源: pip install nuitka)"
+        hint = "还没有安装，执行 pip install nuitka 即可，装好后点「重试」"
         if os.name != "nt":
             # Ubuntu 23.04+ / Debian 12+ 的系统 Python 受 PEP 668 保护, pip 直装会被拒绝
-            hint = ("系统 Python 禁止 pip 直装 (PEP 668): 先执行 "
-                    "python3 -m venv .venv && .venv/bin/pip install nuitka, "
+            hint = ("系统 Python 禁止 pip 直装（PEP 668）。建议先用虚拟环境："
+                    "python3 -m venv .venv && .venv/bin/pip install nuitka，"
                     "再到「解释器」页选中 .venv/bin/python")
         items.append(("Nuitka", "error", "未检测到", hint))
 
@@ -1094,7 +1114,9 @@ def run_mingw_download(log_queue, stop_event):
         return
     python = resolve_python()
     if not python:
-        log_queue.put(("error", "找不到可用的 Python 解释器(需已安装 Nuitka)。"))
+        log_queue.put(("error", "还没有找到可用的 Python 解释器（需要先安装 Nuitka）。"
+                               "请先安装 Python 并执行 pip install nuitka，"
+                               "或在「解释器」页选择一个已装好 Nuitka 的解释器。"))
         log_queue.put(("mingw_done", -1))
         return
     tmp = tempfile.mkdtemp(prefix="nuitka_mingw_")
